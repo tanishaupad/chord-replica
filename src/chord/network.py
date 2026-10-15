@@ -1,8 +1,8 @@
-"""A static Chord overlay whose peers communicate over HTTP.
+"""HTTP transport and lookup for Chord peers.
 
 The complete membership list is used only to prepare node configurations.
 Each running node receives its own successor and fingers, never the full ring.
-Dynamic membership and repair are later milestones.
+The mutable node implementation supplies live snapshots to this transport.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
+from urllib.request import Request
 
 from .ring import Ring, in_interval
 
@@ -103,6 +104,17 @@ def get_json(url: str, timeout: float = 1.0) -> dict[str, Any]:
         return json.load(response)
 
 
+def post_json(url: str, value: dict[str, Any], timeout: float = 1.0) -> dict[str, Any]:
+    request = Request(
+        url,
+        data=json.dumps(value).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=timeout) as response:
+        return json.load(response)
+
+
 def lookup(config: NodeConfig, identifier: int, timeout: float = 1.0) -> dict[str, Any]:
     """Iteratively contact nodes until one identifies the owner."""
     if not 0 <= identifier < (1 << config.bits):
@@ -133,16 +145,25 @@ def lookup(config: NodeConfig, identifier: int, timeout: float = 1.0) -> dict[st
     raise RuntimeError("lookup exceeded hop limit")
 
 
-def make_handler(config: NodeConfig) -> type[BaseHTTPRequestHandler]:
+def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
             parsed = urlsplit(self.path)
             try:
+                config = node.snapshot() if hasattr(node, "snapshot") else node
                 if parsed.path == "/health":
                     self.send_json(200, {"status": "ok", "node": config.self_peer.to_dict()})
                     return
                 if parsed.path == "/state":
-                    self.send_json(200, config.to_dict())
+                    state = config.to_dict()
+                    if hasattr(node, "predecessor"):
+                        predecessor = node.predecessor()
+                        state["predecessor"] = predecessor.to_dict() if predecessor else None
+                    self.send_json(200, state)
+                    return
+                if parsed.path == "/predecessor" and hasattr(node, "predecessor"):
+                    predecessor = node.predecessor()
+                    self.send_json(200, {"predecessor": predecessor.to_dict() if predecessor else None})
                     return
                 if parsed.path not in ("/step", "/lookup"):
                     self.send_json(404, {"error": "unknown endpoint"})
@@ -158,6 +179,20 @@ def make_handler(config: NodeConfig) -> type[BaseHTTPRequestHandler]:
             except RuntimeError as exc:
                 self.send_json(503, {"error": str(exc)})
 
+        def do_POST(self) -> None:
+            if self.path != "/notify" or not hasattr(node, "notify"):
+                self.send_json(404, {"error": "unknown endpoint"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 4096:
+                    raise ValueError("invalid request length")
+                body = json.loads(self.rfile.read(length))
+                node.notify(Peer.from_dict(body["peer"]))
+                self.send_json(200, {"status": "ok"})
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                self.send_json(400, {"error": str(exc)})
+
         def send_json(self, status: int, value: dict[str, Any]) -> None:
             payload = json.dumps(value).encode("utf-8")
             self.send_response(status)
@@ -172,10 +207,22 @@ def make_handler(config: NodeConfig) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
-def serve(config: NodeConfig, host: str, port: int) -> None:
-    server = ThreadingHTTPServer((host, port), make_handler(config))
+def serve(node: Any, host: str, port: int, *, join: str | None = None, interval: float = 0.2) -> None:
+    server = ThreadingHTTPServer((host, port), make_handler(node))
+    stop = None
+    maintenance = None
     try:
+        if join is not None:
+            node.join(join)
+        if hasattr(node, "maintenance_loop"):
+            import threading
+            stop = threading.Event()
+            maintenance = threading.Thread(target=node.maintenance_loop, args=(stop, interval), daemon=True)
+            maintenance.start()
         server.serve_forever()
     finally:
+        if stop is not None:
+            stop.set()
+        if maintenance is not None:
+            maintenance.join(timeout=2)
         server.server_close()
-

@@ -11,10 +11,13 @@ model that can serve as an oracle for the networked implementation.
 - Exhaustive lookup checks for several small ring configurations.
 - Independent HTTP node processes with local successor and finger state.
 - Iterative network lookup with an owner, route trace, timeout, and cycle guard.
+- Live joins through any running node, followed by stabilization, notification,
+  predecessor checks, and incremental finger refresh.
 
 The `Ring` class deliberately has a complete node list so tests can calculate
 the correct answer. Networked nodes hold only local successor and finger state.
-Topology is static for this milestone; joining and maintenance come next.
+The current network handles planned joins. Graceful leaves, abrupt successor
+failures, and stored values are later milestones.
 
 Run tests from the repository root:
 
@@ -35,6 +38,24 @@ curl 'http://127.0.0.1:8100/lookup?identifier=25'
 The lookup response includes the owner and visited node IDs. `/state` shows a
 node's successor and finger table. Stop the cluster with Ctrl+C.
 
+To see a ring grow while it runs, use separate terminals:
+
+```bash
+PYTHONPATH=src python3 -m chord.node --id 5 --port 8200
+PYTHONPATH=src python3 -m chord.node --id 38 --port 8201 --join http://127.0.0.1:8200
+PYTHONPATH=src python3 -m chord.node --id 17 --port 8202 --join http://127.0.0.1:8201
+```
+
+After a moment, query any entry node:
+
+```bash
+curl 'http://127.0.0.1:8200/lookup?identifier=25'
+curl 'http://127.0.0.1:8201/state'
+```
+
+The default ring has 64 identifiers (`--bits 6`). Set the same `--bits` on all
+live nodes if you choose another size. Node identifiers must be unique.
+
 To run nodes individually, prepare one JSON file per node with `build_static_configs`:
 
 ```python
@@ -49,7 +70,6 @@ at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
 ## Next milestones
 
-1. Add create, join, stabilization, and finger maintenance.
-2. Add key/value operations and data transfer on membership changes.
-3. Add successor lists, replicated records, and single-node failure recovery.
-4. Measure lookup hops, latency, and recovery time.
+1. Add key/value operations and data transfer on membership changes.
+2. Add graceful leave, successor lists, replicated records, and crash recovery.
+3. Measure lookup hops, latency, and recovery time.
