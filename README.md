@@ -13,23 +13,24 @@ model that can serve as an oracle for the networked implementation.
 - Iterative network lookup with an owner, route trace, timeout, and cycle guard.
 - Live joins through any running node, followed by stabilization, notification,
   predecessor checks, and incremental finger refresh.
-- In-memory string key/value operations (`PUT`, `GET`, `DELETE`) through any
-  node, with affected records handed to a joining node.
+- String key/value operations (`PUT`, `GET`, `DELETE`) through any node, with
+  affected records handed to a joining node. Optional SQLite files retain data
+  and request IDs across a process restart.
 - Graceful leave transfers primary records to the successor and reconnects
   the immediate neighbors.
 - One successor keeps a backup copy of each owner's records. A successor list
   helps repair routing after a crash, and the surviving successor promotes
   the failed predecessor's backup records.
 - Versioned deletion markers prevent an older backup from reviving a key.
-- Request IDs make repeated `PUT` and `DELETE` calls idempotent, including
-  after a join handoff or promotion of a backup.
+- Request IDs make repeated `PUT` and `DELETE` calls idempotent within a
+  configurable retry window, including after a join handoff or backup promotion.
 - Join handoffs use reusable tokens and a 10-second lease. An interrupted
   transfer can resume; an abandoned one unfreezes the source's keys.
 
 The `Ring` class deliberately has a complete node list so tests can calculate
 the correct answer. Networked nodes hold local neighbor, successor-list, finger,
 and record state. Nodes can join, leave gracefully, and recover after a tested
-single-node crash. Values remain in memory and are lost if every copy is stopped.
+single-node crash. Without `--db`, values remain in memory.
 
 Run tests from the repository root:
 
@@ -58,6 +59,19 @@ PYTHONPATH=src python3 -m chord.node --id 38 --port 8201 --join http://127.0.0.1
 PYTHONPATH=src python3 -m chord.node --id 17 --port 8202 --join http://127.0.0.1:8201
 ```
 
+To keep each node's records, backup, request IDs, and handoff state across a
+process restart, give each node a separate SQLite file, for example:
+
+```bash
+PYTHONPATH=src python3 -m chord.node --id 5 --port 8200 --db data/node-5.sqlite3
+```
+
+Create the `data` directory first. Restart with the same node ID, port, and
+database path. A standalone node can resume directly; a node returning to a
+live ring should use `--join` and allow membership to converge. The default
+request-ID retry window is 24 hours; change it with `--retry-window SECONDS`
+on every node. Reuse of an ID after its window expires is a new write.
+
 After a moment, query any entry node:
 
 ```bash
@@ -85,7 +99,8 @@ curl -X PUT 'http://127.0.0.1:8200/kv?key=student-42' \
 
 You can send the same request to another entry node if the response was lost.
 The original result, including its version, is returned without applying the
-write twice. Reusing an ID with different content returns HTTP 400. When the
+write twice within the retry window. Reusing an ID with different content
+returns HTTP 400 during that window. When the
 header is omitted, the server creates an ID and includes it in a successful
 response; for retries after a lost response, supply your own ID from the start.
 
@@ -104,12 +119,15 @@ The first replication policy uses two copies: a primary and a copy on its
 successor. After membership converges, a completed write has received an
 acknowledgement from that backup when at least two nodes are present. During failover, operations can return
 HTTP 503 and should be retried. A timed-out write has an uncertain outcome.
-Backups and primaries are all in memory; this is not restart durability, and
-simultaneous failures or network partitions are outside the tested guarantee.
+Without `--db`, backups and primaries are all in memory. With `--db`, local
+state survives a process restart, but simultaneous failures or network
+partitions are outside the tested guarantee.
 The current implementation sends the owner's full record snapshot to its
 successor after each write and maintenance pass. This keeps the first version
 simple, but costs more bandwidth as the number of records grows. The request-ID
-history is also kept in memory without a size limit in this prototype.
+history is pruned after its retry window. SQLite persistence currently writes
+the node's complete state after each change, so it is intended for learning
+and small rings rather than large datasets.
 
 A join token can be queried at `/handoff/status?token=...` and finishing the
 same token twice is safe. An unfinished transfer expires after 10 seconds;
@@ -151,7 +169,6 @@ at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
 1. Replace full-snapshot replication on each write with per-record updates and
    periodic reconciliation.
-2. Persist request IDs and handoff state, and bound the deduplication history
-   without allowing old retries to apply twice.
-3. Add durable local storage, if process restart survival is desired.
-4. Test concurrent joins, partitions, and larger failure combinations.
+2. Replace complete SQLite state rewrites with transactional record and request
+   tables; test restart during a live multi-node handoff.
+3. Test concurrent joins, partitions, and larger failure combinations.

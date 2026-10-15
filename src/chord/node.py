@@ -17,16 +17,21 @@ def main() -> None:
     parser.add_argument("--bits", type=int, default=6)
     parser.add_argument("--join", help="URL of any running node to join")
     parser.add_argument("--interval", type=float, default=0.2, help="maintenance interval in seconds")
+    parser.add_argument("--db", type=Path, help="SQLite file for durable node data")
+    parser.add_argument("--retry-window", type=float, default=86400,
+                        help="seconds to remember write request IDs (default: 86400)")
     args = parser.parse_args()
     if args.config is not None:
-        if args.id is not None or args.join is not None:
-            parser.error("static config cannot be combined with --id or --join")
+        if args.id is not None or args.join is not None or args.db is not None:
+            parser.error("static config cannot be combined with --id, --join, or --db")
         node = NodeConfig.from_dict(json.loads(args.config.read_text()))
     else:
-        if args.id is None or args.interval <= 0:
-            parser.error("live nodes require --id and a positive --interval")
+        if args.id is None or args.interval <= 0 or args.retry_window <= 0:
+            parser.error("live nodes require --id, a positive --interval, and a positive --retry-window")
         node = MutableNode(Peer(args.id, f"http://{args.host}:{args.port}"), args.bits,
-                           joining=args.join is not None)
+                           joining=args.join is not None,
+                           db_path=str(args.db) if args.db else None,
+                           retry_window=args.retry_window)
     serve(node, args.host, args.port, join=args.join, interval=args.interval)
 
 

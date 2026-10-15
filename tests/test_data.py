@@ -3,8 +3,10 @@ import os
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -37,6 +39,47 @@ def key_url(peer, key):
 
 
 class StoreTests(unittest.TestCase):
+    def test_database_restores_write_and_request_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "node.sqlite3")
+            first = Store(6, 38, db_path=path)
+            result = first.operate("put", "durable", "hello", "retry-me")
+            first._db.close()
+            restarted = Store(6, 38, db_path=path)
+            self.assertEqual(restarted.operate("get", "durable")["value"], "hello")
+            self.assertEqual(restarted.operate("put", "durable", "hello", "retry-me"), result)
+            self.assertEqual(restarted.snapshot()["records"]["durable"]["version"], 1)
+            restarted._db.close()
+
+    def test_retry_window_expires_without_dropping_record(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "node.sqlite3")
+            with patch("chord.store.time.time", return_value=1000):
+                first = Store(6, 38, db_path=path, retry_window=10)
+                first.operate("put", "durable", "hello", "retry-me")
+                first._db.close()
+            with patch("chord.store.time.time", return_value=1011):
+                restarted = Store(6, 38, db_path=path, retry_window=10)
+                self.assertEqual(restarted.export_requests(), {})
+                self.assertEqual(restarted.operate("get", "durable")["value"], "hello")
+                self.assertEqual(restarted.operate("put", "durable", "hello", "retry-me")["version"], 2)
+                restarted._db.close()
+
+    def test_database_restores_backup_and_handoff_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "node.sqlite3")
+            store = Store(6, 38, db_path=path)
+            store.sync_replica(17, {"generation": 1, "records": {
+                "backup-key": {"value": "saved", "version": 1}}, "requests": {}})
+            handoff = store.begin_handoff(17, Peer(29, "http://127.0.0.1:9999"))
+            store._db.close()
+            restarted = Store(6, 38, db_path=path)
+            self.assertEqual(restarted.handoff_status(handoff["token"]), "pending")
+            self.assertEqual(restarted.promote_replica(17), 1)
+            restarted.abort_handoff(handoff["token"])
+            self.assertEqual(restarted.operate("get", "backup-key")["value"], "saved")
+            restarted._db.close()
+
     def test_leave_retries_after_partial_neighbor_update(self):
         node = MutableNode(Peer(17, "http://127.0.0.1:9017"))
         node.set_predecessor(Peer(5, "http://127.0.0.1:9005"))
@@ -172,7 +215,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(source.handoff_status(first["token"]), "pending")
         with self.assertRaises(RuntimeError):
             source.operate("put", key, "blocked", "later")
-        self.assertTrue(source.expire_handoff(10, now=time.monotonic() + 11))
+        self.assertTrue(source.expire_handoff(10, now=time.time() + 11))
         self.assertEqual(source.handoff_status(first["token"]), "unknown")
         self.assertEqual(source.operate("get", key)["value"], "safe")
         with self.assertRaises(ValueError):

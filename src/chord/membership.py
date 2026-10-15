@@ -13,7 +13,8 @@ from .store import Store
 class MutableNode:
     """One peer's local routing state; no complete membership list is stored."""
 
-    def __init__(self, self_peer: Peer, bits: int = 6, *, joining: bool = False):
+    def __init__(self, self_peer: Peer, bits: int = 6, *, joining: bool = False,
+                 db_path: str | None = None, retry_window: float = 86400):
         if not 1 <= bits <= 256 or not 0 <= self_peer.identifier < (1 << bits):
             raise ValueError("invalid identifier width or node identifier")
         self.self_peer = self_peer
@@ -27,7 +28,7 @@ class MutableNode:
         self._leaving = False
         self._ready = not joining
         self.stop_requested = threading.Event()
-        self.store = Store(bits, self_peer.identifier)
+        self.store = Store(bits, self_peer.identifier, db_path=db_path, retry_window=retry_window)
 
     def snapshot(self) -> NodeConfig:
         with self._lock:

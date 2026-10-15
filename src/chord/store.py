@@ -1,9 +1,11 @@
-"""In-memory key/value storage and safe, one-at-a-time join handoffs."""
+"""Key/value storage and safe, one-at-a-time join handoffs."""
 
 from __future__ import annotations
 
 import threading
 import time
+import json
+import sqlite3
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -40,9 +42,13 @@ class Record:
 
 
 class Store:
-    def __init__(self, bits: int, owner_id: int):
+    def __init__(self, bits: int, owner_id: int, *, db_path: str | None = None,
+                 retry_window: float = 86400):
+        if retry_window <= 0:
+            raise ValueError("retry window must be positive")
         self.bits = bits
         self.owner_id = owner_id
+        self.retry_window = retry_window
         self._records: dict[str, Record] = {}
         self._generation = 0
         self._replicas: dict[int, dict[str, Record]] = {}
@@ -53,6 +59,75 @@ class Store:
         self._pending: Transfer | None = None
         self._redirects: list[Transfer] = []
         self._completed: set[str] = set()
+        self._db = sqlite3.connect(db_path, check_same_thread=False) if db_path else None
+        if self._db is not None:
+            self._db.execute("CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL)")
+            row = self._db.execute("SELECT payload FROM state WHERE id = 1").fetchone()
+            if row:
+                self._load(json.loads(row[0]))
+
+    def _load(self, data: dict) -> None:
+        if data["bits"] != self.bits or data["owner_id"] != self.owner_id:
+            raise ValueError("database belongs to a different node")
+        self._records = {key: Record.from_dict(value) for key, value in data["records"].items()}
+        self._generation = data["generation"]
+        self._requests = data["requests"]
+        self._replicas = {int(owner): {key: Record.from_dict(value) for key, value in records.items()}
+                          for owner, records in data["replicas"].items()}
+        self._replica_generations = {int(k): v for k, v in data["replica_generations"].items()}
+        self._replica_requests = {int(k): v for k, v in data["replica_requests"].items()}
+        self._pending = self._transfer_from_dict(data.get("pending"))
+        self._redirects = [self._transfer_from_dict(value) for value in data.get("redirects", [])]
+        self._completed = set(data.get("completed", []))
+
+    @staticmethod
+    def _transfer_from_dict(value: dict | None) -> Transfer | None:
+        if value is None:
+            return None
+        return Transfer(value["token"], value["start"], value["end"],
+                        Peer.from_dict(value["target"]), value["started_at"])
+
+    @staticmethod
+    def _transfer_to_dict(value: Transfer | None) -> dict | None:
+        if value is None:
+            return None
+        return {"token": value.token, "start": value.start, "end": value.end,
+                "target": value.target.to_dict(), "started_at": value.started_at}
+
+    def _persist(self) -> None:
+        if self._db is None:
+            return
+        data = {
+            "bits": self.bits, "owner_id": self.owner_id,
+            "records": self.export(), "generation": self._generation,
+            "requests": self._requests,
+            "replicas": {str(owner): {key: record.to_dict() for key, record in records.items()}
+                         for owner, records in self._replicas.items()},
+            "replica_generations": self._replica_generations,
+            "replica_requests": self._replica_requests,
+            "pending": self._transfer_to_dict(self._pending),
+            "redirects": [self._transfer_to_dict(value) for value in self._redirects],
+            "completed": sorted(self._completed),
+        }
+        try:
+            with self._db:
+                self._db.execute("INSERT OR REPLACE INTO state (id, payload) VALUES (1, ?)",
+                                 (json.dumps(data),))
+        except Exception:
+            row = self._db.execute("SELECT payload FROM state WHERE id = 1").fetchone()
+            if row:
+                self._load(json.loads(row[0]))
+            raise
+
+    def _prune_requests(self) -> None:
+        now = time.time()
+        self._requests = {key: entry for key, entry in self._requests.items()
+                          if entry.get("expires_at", now + self.retry_window) > now}
+        for owner, entries in self._replica_requests.items():
+            self._replica_requests[owner] = {
+                key: entry for key, entry in entries.items()
+                if entry.get("expires_at", now + self.retry_window) > now
+            }
 
     def operate(self, action: str, key: str, value: str | None = None,
                 request_id: str | None = None) -> dict:
@@ -65,6 +140,7 @@ class Store:
         identifier = hash_identifier(key, self.bits)
         modulus = 1 << self.bits
         with self._lock:
+            self._prune_requests()
             pending = self._pending
             if pending and in_interval(identifier, pending.start, pending.end, modulus, include_end=True):
                 raise RuntimeError("key range is being transferred; retry shortly")
@@ -94,7 +170,9 @@ class Store:
                 result = {"stored": True, "request_id": request_id, "version": next_version}
             self._requests[request_id] = {
                 "action": action, "key": key, "value": value, "result": result,
+                "expires_at": time.time() + self.retry_window,
             }
+            self._persist()
             return dict(result)
 
     def begin_handoff(self, start: int, joining: Peer) -> dict:
@@ -110,8 +188,9 @@ class Store:
                     raise RuntimeError("another handoff is in progress")
                 transfer = self._pending
             else:
-                transfer = Transfer(uuid4().hex, start, joining.identifier, joining, time.monotonic())
+                transfer = Transfer(uuid4().hex, start, joining.identifier, joining, time.time())
                 self._pending = transfer
+                self._persist()
             records = {
                 key: record.to_dict() for key, record in self._records.items()
                 if in_interval(hash_identifier(key, self.bits), start, joining.identifier, modulus, include_end=True)
@@ -130,6 +209,7 @@ class Store:
             if not isinstance(request_id, str) or not isinstance(entry, dict) or entry.get("key") not in parsed:
                 raise ValueError("invalid handoff request ledger")
         with self._lock:
+            self._prune_requests()
             for key, record in parsed.items():
                 old = self._records.get(key)
                 if old is None or record.version > old.version:
@@ -137,6 +217,7 @@ class Store:
                     self._generation += 1
             for request_id, entry in requests.items():
                 self._requests.setdefault(request_id, dict(entry))
+            self._persist()
 
     def finish_handoff(self, token: str) -> None:
         with self._lock:
@@ -155,6 +236,7 @@ class Store:
             self._redirects.append(transfer)
             self._completed.add(token)
             self._pending = None
+            self._persist()
 
     def abort_handoff(self, token: str) -> None:
         with self._lock:
@@ -162,6 +244,7 @@ class Store:
                 return
             self._require_transfer(token)
             self._pending = None
+            self._persist()
 
     def _require_transfer(self, token: str) -> Transfer:
         if self._pending is None or self._pending.token != token:
@@ -180,10 +263,11 @@ class Store:
         with self._lock:
             if self._pending is None:
                 return False
-            current = time.monotonic() if now is None else now
+            current = time.time() if now is None else now
             if current - self._pending.started_at < max_age:
                 return False
             self._pending = None
+            self._persist()
             return True
 
     def handoff_status(self, token: str) -> str:
@@ -200,6 +284,7 @@ class Store:
 
     def export_requests(self) -> dict[str, dict]:
         with self._lock:
+            self._prune_requests()
             return {request_id: dict(entry) for request_id, entry in self._requests.items()}
 
     def snapshot(self) -> dict:
@@ -216,11 +301,13 @@ class Store:
         records = {key: Record.from_dict(value) for key, value in snapshot["records"].items()}
         requests = snapshot.get("requests", {})
         with self._lock:
+            self._prune_requests()
             if generation >= self._replica_generations.get(owner_id, -1):
                 self._replicas[owner_id] = records
                 self._replica_requests[owner_id] = {request_id: dict(entry)
                                                     for request_id, entry in requests.items()}
                 self._replica_generations[owner_id] = generation
+                self._persist()
 
     def promote_replica(self, owner_id: int) -> int:
         with self._lock:
@@ -240,6 +327,7 @@ class Store:
                     promoted += 1
             for request_id, entry in requests.items():
                 self._requests.setdefault(request_id, entry)
+            self._persist()
             return promoted
 
     def replica_count(self) -> int:
