@@ -73,7 +73,13 @@ The reference `Ring` model checks ownership and routing. Integration tests
 start separate HTTP node processes and exercise joins, leaves, retries,
 single-node crashes, backup promotion, and SQLite restart. A live test kills
 and restarts a backup, makes concurrent acknowledged writes, then kills the
-owner and checks every key and a retried request ID. The recovery benchmark
+owner and checks every key and a retried request ID. Another live test restarts
+the source of a pending join handoff: its SQLite-backed token and frozen range
+survive, the joining node finishes the same transfer, and the original write
+result remains retryable. If no joining node returns, the persisted lease can
+expire and reopen the range. This is a deliberate choice to keep source-owned
+data safe when a restart interrupts the transfer; it can briefly delay writes
+in that range. The recovery benchmark
 measures how long a four-node ring takes to serve reads after one node is
 killed. It also characterizes an adjacent owner-and-backup failure without
 asserting data survival: both copies of that owner's keys can be lost. These

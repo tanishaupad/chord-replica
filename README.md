@@ -33,6 +33,8 @@ The reasons behind the protocol and storage choices are kept in
   transfer can resume; an abandoned one unfreezes the source's keys.
 - A live two-node restart test checks that a returning backup catches up, then
   survives the owner's crash after concurrent acknowledged writes.
+- A live join test restarts the source while a handoff is pending, then checks
+  that the joining node finishes the transfer without losing data or retry IDs.
 
 The `Ring` class deliberately has a complete node list so tests can calculate
 the correct answer. Networked nodes hold local neighbor, successor-list, finger,
@@ -191,8 +193,7 @@ at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
 ## Improvements to evaluate next
 
-1. Test process restarts during a live multi-node handoff and strengthen
-   crash-recovery timing checks.
+1. Test joining-node restarts and handoffs in rings with several existing nodes.
 2. Test concurrent joins and network partitions.
 3. If surviving two adjacent failures becomes a goal, increase the replication
    factor and revise the write-acknowledgment policy.

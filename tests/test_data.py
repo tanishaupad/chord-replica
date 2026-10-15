@@ -215,6 +215,21 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(restarted.operate("get", "backup-key")["value"], "saved")
             restarted._db.close()
 
+    def test_abandoned_handoff_expires_after_database_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "node.sqlite3")
+            source = Store(6, 5, db_path=path)
+            key = next(f"expired-restart-{i}" for i in range(1000)
+                       if 5 < hash_identifier(f"expired-restart-{i}", 6) <= 38)
+            source.operate("put", key, "kept", "initial-write")
+            transfer = source.begin_handoff(5, Peer(38, "http://127.0.0.1:9038"))
+            source._db.close()
+            restarted = Store(6, 5, db_path=path)
+            self.assertEqual(restarted.handoff_status(transfer["token"]), "pending")
+            self.assertTrue(restarted.expire_handoff(10, now=time.time() + 11))
+            self.assertEqual(restarted.operate("get", key)["value"], "kept")
+            restarted._db.close()
+
     def test_leave_retries_after_partial_neighbor_update(self):
         node = MutableNode(Peer(17, "http://127.0.0.1:9017"))
         node.set_predecessor(Peer(5, "http://127.0.0.1:9005"))

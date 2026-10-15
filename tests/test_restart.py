@@ -14,7 +14,7 @@ from urllib.parse import quote
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from chord.network import Peer, get_json
+from chord.network import Peer, get_json, post_json
 from chord.ring import Ring, hash_identifier
 
 
@@ -47,6 +47,67 @@ def put(peer, key, value, request_id):
 
 
 class LiveRestartTests(unittest.TestCase):
+    def test_source_restarts_during_join_handoff(self):
+        ports = [free_port(), free_port()]
+        source = Peer(5, f"http://127.0.0.1:{ports[0]}")
+        joining = Peer(38, f"http://127.0.0.1:{ports[1]}")
+        key = next(f"handoff-restart-{i}" for i in range(1000)
+                   if 5 < hash_identifier(f"handoff-restart-{i}", 6) <= 38)
+        processes = []
+        with tempfile.TemporaryDirectory() as directory:
+            source_db = str(Path(directory) / "source.sqlite3")
+            joining_db = str(Path(directory) / "joining.sqlite3")
+
+            def launch(peer, db_path, join_url=None):
+                command = [sys.executable, "-m", "chord.node", "--id", str(peer.identifier),
+                           "--port", str(ports[0] if peer == source else ports[1]),
+                           "--interval", "0.05", "--db", db_path]
+                if join_url:
+                    command += ["--join", join_url]
+                process = subprocess.Popen(command, env={**os.environ, "PYTHONPATH": "src"},
+                                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                processes.append(process)
+                wait_for(lambda: get_json(f"{peer.url}/health", timeout=0.2)["status"] == "ok",
+                         f"node {peer.identifier} startup")
+                return process
+
+            try:
+                original = launch(source, source_db)
+                first = put(source, key, "survives-handoff", "handoff-restart-write")
+                handoff = post_json(f"{source.url}/handoff/begin", {"peer": joining.to_dict()})
+                self.assertIn(key, handoff["records"])
+                self.assertIn("handoff-restart-write", handoff["requests"])
+                original.kill()
+                original.wait(timeout=3)
+                launch(source, source_db)
+                self.assertEqual(get_json(f"{source.url}/handoff/status?token={handoff['token']}")["status"],
+                                 "pending")
+                with self.assertRaises(HTTPError) as frozen:
+                    put(source, key, "unwanted", "frozen-write")
+                self.assertEqual(frozen.exception.code, 503)
+                frozen.exception.close()
+
+                launch(joining, joining_db, source.url)
+                wait_for(lambda: get_json(
+                    f"{source.url}/handoff/status?token={handoff['token']}")["status"] == "committed",
+                    "handoff commit after source restart")
+                wait_for(lambda: get_json(f"{source.url}/state")["successor"]["identifier"] == 38,
+                         "ring convergence after handoff")
+                self.assertEqual(get_json(f"{joining.url}/kv?key={quote(key)}")["value"],
+                                 "survives-handoff")
+                self.assertEqual(put(joining, key, "survives-handoff", "handoff-restart-write")["version"],
+                                 first["version"])
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.terminate()
+                for process in processes:
+                    try:
+                        process.communicate(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+
     def test_backup_restarts_then_survives_owner_crash(self):
         ports = [free_port(), free_port()]
         peers = [Peer(5, f"http://127.0.0.1:{ports[0]}"),
