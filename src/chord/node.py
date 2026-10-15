@@ -25,7 +25,8 @@ def main() -> None:
     else:
         if args.id is None or args.interval <= 0:
             parser.error("live nodes require --id and a positive --interval")
-        node = MutableNode(Peer(args.id, f"http://{args.host}:{args.port}"), args.bits)
+        node = MutableNode(Peer(args.id, f"http://{args.host}:{args.port}"), args.bits,
+                           joining=args.join is not None)
     serve(node, args.host, args.port, join=args.join, interval=args.interval)
 
 

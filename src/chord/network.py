@@ -8,6 +8,7 @@ The mutable node implementation supplies live snapshots to this transport.
 from __future__ import annotations
 
 import json
+from uuid import uuid4
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -148,7 +149,8 @@ def lookup(config: NodeConfig, identifier: int, timeout: float = 1.0) -> dict[st
     raise RuntimeError("lookup exceeded hop limit")
 
 
-def data_operation(node: Any, action: str, key: str, value: str | None = None) -> tuple[dict, Peer]:
+def data_operation(node: Any, action: str, key: str, value: str | None = None,
+                   request_id: str | None = None) -> tuple[dict, Peer]:
     """Find a key owner and follow handoff redirects if routing is still stale."""
     config = node.snapshot()
     result = lookup(config, hash_identifier(key, config.bits))
@@ -160,10 +162,19 @@ def data_operation(node: Any, action: str, key: str, value: str | None = None) -
         seen.add(current.identifier)
         try:
             response = (
-                node.operate_record(action, key, value)
+                node.operate_record(action, key, value, request_id)
                 if current == config.self_peer
-                else post_json(f"{current.url}/record", {"action": action, "key": key, "value": value})
+                else post_json(f"{current.url}/record", {"action": action, "key": key,
+                                                         "value": value, "request_id": request_id})
             )
+        except HTTPError as exc:
+            if exc.code == 400:
+                try:
+                    message = json.load(exc).get("error", "invalid record request")
+                except (ValueError, OSError):
+                    message = "invalid record request"
+                raise ValueError(message) from exc
+            raise RuntimeError(f"record owner {current.identifier} is unavailable") from exc
         except OSError as exc:
             raise RuntimeError(f"record owner {current.identifier} is unavailable") from exc
         if "redirect" not in response:
@@ -179,7 +190,8 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
             try:
                 config = node.snapshot() if hasattr(node, "snapshot") else node
                 if parsed.path == "/health":
-                    self.send_json(200, {"status": "ok", "node": config.self_peer.to_dict()})
+                    status = "ok" if not hasattr(node, "ready") or node.ready() else "joining"
+                    self.send_json(200, {"status": status, "node": config.self_peer.to_dict()})
                     return
                 if parsed.path == "/state":
                     state = config.to_dict()
@@ -193,6 +205,12 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                 if parsed.path == "/predecessor" and hasattr(node, "predecessor"):
                     predecessor = node.predecessor()
                     self.send_json(200, {"predecessor": predecessor.to_dict() if predecessor else None})
+                    return
+                if parsed.path == "/handoff/status" and hasattr(node, "store"):
+                    tokens = parse_qs(parsed.query).get("token", [])
+                    if len(tokens) != 1:
+                        raise ValueError("provide one handoff token")
+                    self.send_json(200, {"status": node.store.handoff_status(tokens[0])})
                     return
                 if parsed.path == "/kv" and hasattr(node, "store"):
                     key = self.query_key(parsed.query)
@@ -212,6 +230,8 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                 self.send_json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 self.send_json(503, {"error": str(exc)})
+            except OSError as exc:
+                self.send_json(503, {"error": str(exc)})
 
         def do_POST(self) -> None:
             if not hasattr(node, "notify"):
@@ -223,7 +243,8 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                     node.notify(Peer.from_dict(body["peer"]))
                     result = {"status": "ok"}
                 elif self.path == "/record":
-                    result = node.operate_record(body["action"], body["key"], body.get("value"))
+                    result = node.operate_record(body["action"], body["key"], body.get("value"),
+                                                 body.get("request_id"))
                 elif self.path == "/handoff/begin":
                     result = node.begin_handoff(Peer.from_dict(body["peer"]))
                 elif self.path == "/handoff/finish":
@@ -233,7 +254,7 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                     node.store.abort_handoff(body["token"])
                     result = {"status": "ok"}
                 elif self.path == "/depart/absorb":
-                    node.store.install(body["records"])
+                    node.store.install(body["records"], body.get("requests", {}))
                     node.sync_replica()
                     result = {"status": "ok"}
                 elif self.path == "/depart/predecessor":
@@ -256,6 +277,8 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                 self.send_json(400, {"error": str(exc)})
             except RuntimeError as exc:
                 self.send_json(503, {"error": str(exc)})
+            except OSError as exc:
+                self.send_json(503, {"error": str(exc)})
 
         def do_PUT(self) -> None:
             self.mutate("put")
@@ -271,7 +294,8 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
             try:
                 key = self.query_key(parsed.query)
                 value = self.read_body().get("value") if action == "put" else None
-                result, owner = data_operation(node, action, key, value)
+                request_id = self.headers.get("X-Request-ID") or uuid4().hex
+                result, owner = data_operation(node, action, key, value, request_id)
                 self.send_json(200, {"key": key, "owner": owner.to_dict(), **result})
             except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 self.send_json(400, {"error": str(exc)})

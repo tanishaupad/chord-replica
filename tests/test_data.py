@@ -5,11 +5,13 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 from chord.network import Peer, get_json, post_json
+from chord.membership import MutableNode
 from chord.ring import Ring, hash_identifier, in_interval
 from chord.store import Store
 
@@ -20,9 +22,12 @@ def free_port():
         return sock.getsockname()[1]
 
 
-def request_json(url, method, payload=None):
+def request_json(url, method, payload=None, request_id=None):
     data = json.dumps(payload).encode() if payload is not None else None
-    request = Request(url, data=data, headers={"Content-Type": "application/json"}, method=method)
+    headers = {"Content-Type": "application/json"}
+    if request_id is not None:
+        headers["X-Request-ID"] = request_id
+    request = Request(url, data=data, headers=headers, method=method)
     with urlopen(request, timeout=1) as response:
         return json.load(response)
 
@@ -32,6 +37,151 @@ def key_url(peer, key):
 
 
 class StoreTests(unittest.TestCase):
+    def test_leave_retries_after_partial_neighbor_update(self):
+        node = MutableNode(Peer(17, "http://127.0.0.1:9017"))
+        node.set_predecessor(Peer(5, "http://127.0.0.1:9005"))
+        node.set_successor(Peer(38, "http://127.0.0.1:9038"))
+        node.store.operate("put", "leave-key", "safe", "before-leave")
+        calls = []
+
+        def flaky_post(url, body):
+            calls.append(url)
+            if len(calls) == 2:
+                raise OSError("response lost")
+            return {"status": "ok"}
+
+        with patch("chord.membership.post_json", side_effect=flaky_post):
+            with self.assertRaises(OSError):
+                node.leave()
+            with self.assertRaises(RuntimeError):
+                node.operate_record("put", "leave-key", "unsafe", "during-leave")
+            node.leave()
+        self.assertTrue(node.stop_requested.is_set())
+        self.assertEqual(node.store.operate("get", "leave-key")["value"], "safe")
+        self.assertEqual(len(calls), 5)
+
+    def test_crash_after_handoff_commit_restores_source_backup(self):
+        source = MutableNode(Peer(5, "http://127.0.0.1:9005"))
+        joining = Peer(38, "http://127.0.0.1:9038")
+        target_store = Store(6, 38)
+        key = next(f"commit-{i}" for i in range(1000)
+                   if 5 < hash_identifier(f"commit-{i}", 6) <= 38)
+        source.store.operate("put", key, "survives", "original-write")
+        transfer = source.store.begin_handoff(5, joining)
+        target_store.install(transfer["records"], transfer["requests"])
+        source.store.sync_replica(38, target_store.snapshot())
+        source.store.finish_handoff(transfer["token"])
+        self.assertIn("redirect", source.store.operate("get", key))
+        with patch("chord.membership.get_json", side_effect=OSError("target crashed")):
+            source.check_redirects()
+        self.assertEqual(source.store.operate("get", key)["value"], "survives")
+        self.assertEqual(source.store.operate("put", key, "survives", "original-write")["version"], 1)
+
+    def test_interrupted_http_join_can_abort_then_join(self):
+        ports = [free_port(), free_port()]
+        first = Peer(5, f"http://127.0.0.1:{ports[0]}")
+        second = Peer(38, f"http://127.0.0.1:{ports[1]}")
+        processes = []
+        key = next(f"http-handoff-{i}" for i in range(1000)
+                   if 5 < hash_identifier(f"http-handoff-{i}", 6) <= 38)
+        try:
+            processes.append(subprocess.Popen(
+                [sys.executable, "-m", "chord.node", "--id", "5", "--port", str(ports[0]),
+                 "--interval", "0.05"], env={**os.environ, "PYTHONPATH": "src"},
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            ))
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    get_json(f"{first.url}/health", timeout=0.2)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        self.fail("first node did not start")
+                    time.sleep(0.03)
+            request_json(key_url(first, key), "PUT", {"value": "safe"}, request_id="handoff-write")
+            payload = {"peer": second.to_dict()}
+            begun = post_json(f"{first.url}/handoff/begin", payload)
+            self.assertEqual(post_json(f"{first.url}/handoff/begin", payload)["token"], begun["token"])
+            self.assertEqual(get_json(f"{first.url}/handoff/status?token={begun['token']}")["status"], "pending")
+            with self.assertRaises(HTTPError) as unavailable:
+                get_json(key_url(first, key))
+            self.assertEqual(unavailable.exception.code, 503)
+            unavailable.exception.close()
+            post_json(f"{first.url}/handoff/abort", {"token": begun["token"]})
+            self.assertEqual(get_json(key_url(first, key))["value"], "safe")
+            processes.append(subprocess.Popen(
+                [sys.executable, "-m", "chord.node", "--id", "38", "--port", str(ports[1]),
+                 "--interval", "0.05", "--join", first.url],
+                env={**os.environ, "PYTHONPATH": "src"},
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            ))
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    state = get_json(f"{second.url}/state", timeout=0.2)
+                    if state["predecessor"] is not None and get_json(f"{second.url}/health")["status"] == "ok":
+                        break
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    self.fail("join did not resume after aborted handoff")
+                time.sleep(0.03)
+            self.assertEqual(get_json(key_url(second, key))["value"], "safe")
+            repeated = request_json(key_url(second, key), "PUT", {"value": "safe"},
+                                    request_id="handoff-write")
+            self.assertEqual(repeated["version"], 1)
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.terminate()
+            for process in processes:
+                try:
+                    process.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+
+    def test_request_id_survives_handoff_and_duplicate_delete(self):
+        source = Store(6, 38)
+        target = Store(6, 29)
+        key = next(f"retry-{i}" for i in range(1000)
+                   if 17 < hash_identifier(f"retry-{i}", 6) <= 29)
+        first = source.operate("put", key, "value", "write-1")
+        self.assertEqual(first["version"], 1)
+        transfer = source.begin_handoff(17, Peer(29, "http://127.0.0.1:9999"))
+        target.install(transfer["records"], transfer["requests"])
+        source.finish_handoff(transfer["token"])
+        self.assertEqual(target.operate("put", key, "value", "write-1"), first)
+        self.assertEqual(target.snapshot()["records"][key]["version"], 1)
+        with self.assertRaises(ValueError):
+            target.operate("put", key, "different", "write-1")
+        deleted = target.operate("delete", key, request_id="delete-1")
+        self.assertTrue(deleted["deleted"])
+        self.assertEqual(target.operate("delete", key, request_id="delete-1"), deleted)
+        self.assertEqual(target.snapshot()["records"][key]["version"], 2)
+
+    def test_interrupted_handoff_can_resume_or_expire(self):
+        source = Store(6, 38)
+        key = next(f"handoff-{i}" for i in range(1000)
+                   if 17 < hash_identifier(f"handoff-{i}", 6) <= 29)
+        source.operate("put", key, "safe", "initial")
+        joining = Peer(29, "http://127.0.0.1:9999")
+        first = source.begin_handoff(17, joining)
+        self.assertEqual(source.begin_handoff(17, joining)["token"], first["token"])
+        self.assertEqual(source.handoff_status(first["token"]), "pending")
+        with self.assertRaises(RuntimeError):
+            source.operate("put", key, "blocked", "later")
+        self.assertTrue(source.expire_handoff(10, now=time.monotonic() + 11))
+        self.assertEqual(source.handoff_status(first["token"]), "unknown")
+        self.assertEqual(source.operate("get", key)["value"], "safe")
+        with self.assertRaises(ValueError):
+            source.finish_handoff(first["token"])
+        resumed = source.begin_handoff(17, joining)
+        self.assertNotEqual(resumed["token"], first["token"])
+        source.abort_handoff(resumed["token"])
+        self.assertEqual(source.operate("get", key)["value"], "safe")
+
     def test_replica_ignores_older_snapshot_and_keeps_tombstone(self):
         store = Store(6, 38)
         store.sync_replica(17, {"generation": 2, "records": {
@@ -69,6 +219,9 @@ class StoreTests(unittest.TestCase):
         processes = []
         keys = [f"record-{i}" for i in range(24)]
         expected = {key: f"value-{index}" for index, key in enumerate(keys)}
+        retry_key = next(f"migrating-{i}" for i in range(1000)
+                         if 5 < hash_identifier(f"migrating-{i}", 6) <= 17)
+        expected[retry_key] = "stable"
         self.assertEqual(len({Ring(ids).owner(hash_identifier(key, 6)) for key in keys}), 4)
         try:
             for index, peer in enumerate(peers):
@@ -97,7 +250,8 @@ class StoreTests(unittest.TestCase):
                     time.sleep(0.03)
                 if index == 0:
                     for key, value in expected.items():
-                        request_json(key_url(peer, key), "PUT", {"value": value})
+                        request_json(key_url(peer, key), "PUT", {"value": value},
+                                     request_id="migrating-write" if key == retry_key else None)
                     expected[keys[0]] = "overwritten"
                     request_json(key_url(peer, keys[0]), "PUT", {"value": "overwritten"})
                     del expected[keys[1]]
@@ -108,6 +262,15 @@ class StoreTests(unittest.TestCase):
                             result = get_json(key_url(entry, key))
                             self.assertEqual(result["value"], value)
                             self.assertEqual(result["owner"]["identifier"], ring.owner(hash_identifier(key, 6)))
+                repeated = request_json(key_url(peer, retry_key), "PUT", {"value": "stable"},
+                                        request_id="migrating-write")
+                self.assertEqual(repeated["version"], 1)
+                if index == len(peers) - 1:
+                    with self.assertRaises(HTTPError) as conflict:
+                        request_json(key_url(peers[0], retry_key), "PUT", {"value": "different"},
+                                     request_id="migrating-write")
+                    self.assertEqual(conflict.exception.code, 400)
+                    conflict.exception.close()
                 current_states = [get_json(f"{active.url}/state") for active in peers[:index + 1]]
                 self.assertEqual(sum(state["record_count"] for state in current_states), len(expected))
             # A stale owner still knows where to send a transferred record.
@@ -206,8 +369,10 @@ class StoreTests(unittest.TestCase):
                 if all(len(keys) == 3 for keys in keys_by_owner.values()):
                     break
             expected = {key: f"value-{key}" for keys in keys_by_owner.values() for key in keys}
+            retry_key = keys_by_owner[17][1]
             for key, value in expected.items():
-                request_json(key_url(peers[0], key), "PUT", {"value": value})
+                request_json(key_url(peers[0], key), "PUT", {"value": value},
+                             request_id="crash-write" if key == retry_key else None)
             deleted = keys_by_owner[17][0]
             request_json(key_url(peers[2], deleted), "DELETE")
             del expected[deleted]
@@ -235,6 +400,9 @@ class StoreTests(unittest.TestCase):
                     self.fail("ring did not recover after abrupt failure")
                 time.sleep(0.05)
             for entry in survivors:
+                repeated = request_json(key_url(entry, retry_key), "PUT",
+                                        {"value": expected[retry_key]}, request_id="crash-write")
+                self.assertEqual(repeated["version"], 1)
                 for key, value in expected.items():
                     with self.subTest(after_crash=entry.identifier, key=key):
                         result = get_json(key_url(entry, key))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 from .network import NodeConfig, Peer, get_json, lookup, post_json
 from .ring import in_interval
@@ -12,7 +13,7 @@ from .store import Store
 class MutableNode:
     """One peer's local routing state; no complete membership list is stored."""
 
-    def __init__(self, self_peer: Peer, bits: int = 6):
+    def __init__(self, self_peer: Peer, bits: int = 6, *, joining: bool = False):
         if not 1 <= bits <= 256 or not 0 <= self_peer.identifier < (1 << bits):
             raise ValueError("invalid identifier width or node identifier")
         self.self_peer = self_peer
@@ -24,6 +25,7 @@ class MutableNode:
         self._fingers = [self_peer] * bits
         self._next_finger = 1 if bits > 1 else 0
         self._leaving = False
+        self._ready = not joining
         self.stop_requested = threading.Event()
         self.store = Store(bits, self_peer.identifier)
 
@@ -36,6 +38,10 @@ class MutableNode:
         with self._lock:
             return self._predecessor
 
+    def ready(self) -> bool:
+        with self._lock:
+            return self._ready
+
     def set_successor(self, peer: Peer) -> None:
         with self._lock:
             self._successor = peer
@@ -43,11 +49,14 @@ class MutableNode:
             self._successors = [peer] + [candidate for candidate in self._successors
                                          if candidate not in (peer, self.self_peer)][:2]
 
-    def operate_record(self, action: str, key: str, value: str | None = None) -> dict:
+    def operate_record(self, action: str, key: str, value: str | None = None,
+                       request_id: str | None = None) -> dict:
         with self._lock:
+            if not self._ready:
+                raise RuntimeError("node is joining; retry shortly")
             if self._leaving:
                 raise RuntimeError("node is leaving; retry shortly")
-        result = self.store.operate(action, key, value)
+        result = self.store.operate(action, key, value, request_id)
         if action in ("put", "delete") and "redirect" not in result:
             self.sync_replica()
         return result
@@ -67,8 +76,6 @@ class MutableNode:
     def leave(self) -> None:
         """Hand primary records to the successor before unlinking this peer."""
         with self._lock:
-            if self._leaving:
-                raise RuntimeError("node is already leaving")
             if self.store.has_pending_handoff():
                 raise RuntimeError("a join handoff is in progress")
             self._leaving = True
@@ -78,12 +85,13 @@ class MutableNode:
             if successor != self.self_peer:
                 if predecessor is None:
                     raise RuntimeError("predecessor is not known; retry shortly")
-                post_json(f"{successor.url}/depart/absorb", {"records": self.store.export()})
+                post_json(f"{successor.url}/depart/absorb", {
+                    "records": self.store.export(), "requests": self.store.export_requests(),
+                })
                 post_json(f"{successor.url}/depart/predecessor", {"peer": predecessor.to_dict()})
                 post_json(f"{predecessor.url}/depart/successor", {"peer": successor.to_dict()})
         except Exception:
-            with self._lock:
-                self._leaving = False
+            # Keep writes frozen. A repeated /leave resumes the same steps.
             raise
         self.stop_requested.set()
 
@@ -113,17 +121,27 @@ class MutableNode:
             self._successor = successor
             self._fingers = [successor] * self.bits
             self._predecessor = None
-        handoff = post_json(f"{successor.url}/handoff/begin", {"peer": self.self_peer.to_dict()})
+        handoff_url = f"{successor.url}/handoff"
+        handoff = self._retry_post(f"{handoff_url}/begin", {"peer": self.self_peer.to_dict()})
         token = handoff["token"]
         try:
-            self.store.install(handoff["records"])
-            post_json(f"{successor.url}/handoff/finish", {"token": token})
+            self.store.install(handoff["records"], handoff.get("requests", {}))
+            # The source holds a backup before it removes the old primary.
+            self.sync_replica()
+            try:
+                self._retry_post(f"{handoff_url}/finish", {"token": token})
+            except OSError:
+                status = get_json(f"{handoff_url}/status?token={token}")["status"]
+                if status != "committed":
+                    raise RuntimeError(f"handoff did not commit: {status}")
         except Exception:
             try:
-                post_json(f"{successor.url}/handoff/abort", {"token": token})
+                post_json(f"{handoff_url}/abort", {"token": token})
             except OSError:
                 pass
             raise
+        with self._lock:
+            self._ready = True
         # The source now redirects old routes to this live node. If this
         # notification is lost, periodic stabilization will send it again.
         try:
@@ -131,6 +149,17 @@ class MutableNode:
         except OSError:
             pass
         self.sync_replica()
+
+    @staticmethod
+    def _retry_post(url: str, body: dict, attempts: int = 3) -> dict:
+        for attempt in range(attempts):
+            try:
+                return post_json(url, body)
+            except OSError:
+                if attempt == attempts - 1:
+                    raise
+                time.sleep(0.1)
+        raise RuntimeError("unreachable retry state")
 
     def begin_handoff(self, joining: Peer) -> dict:
         with self._lock:
@@ -217,6 +246,17 @@ class MutableNode:
                 with self._lock:
                     self._fingers = [config.successor if item == finger else item for item in self._fingers]
 
+    def check_redirects(self) -> None:
+        predecessor = self.predecessor()
+        current_start = predecessor.identifier if predecessor is not None else self.self_peer.identifier
+        for start, target in self.store.redirect_targets():
+            if start != current_start:
+                continue
+            try:
+                get_json(f"{target.url}/health", timeout=0.2)
+            except OSError:
+                self.store.promote_replica(target.identifier)
+
     def fix_finger(self) -> None:
         if self.bits == 1:
             return
@@ -246,11 +286,13 @@ class MutableNode:
 
     def maintenance_loop(self, stop: threading.Event, interval: float) -> None:
         while not stop.wait(interval):
+            self.store.expire_handoff(max_age=10.0)
             with self._lock:
                 if self._leaving:
                     continue
             for action in (self.check_successor, self.check_predecessor,
-                           self.check_fingers, self.stabilize, self.fix_finger):
+                           self.check_redirects, self.check_fingers,
+                           self.stabilize, self.fix_finger):
                 try:
                     action()
                 except (OSError, RuntimeError, ValueError):

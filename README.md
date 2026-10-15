@@ -21,6 +21,10 @@ model that can serve as an oracle for the networked implementation.
   helps repair routing after a crash, and the surviving successor promotes
   the failed predecessor's backup records.
 - Versioned deletion markers prevent an older backup from reviving a key.
+- Request IDs make repeated `PUT` and `DELETE` calls idempotent, including
+  after a join handoff or promotion of a backup.
+- Join handoffs use reusable tokens and a 10-second lease. An interrupted
+  transfer can resume; an abandoned one unfreezes the source's keys.
 
 The `Ring` class deliberately has a complete node list so tests can calculate
 the correct answer. Networked nodes hold local neighbor, successor-list, finger,
@@ -70,6 +74,21 @@ curl 'http://127.0.0.1:8201/kv?key=student-42'
 curl -X DELETE 'http://127.0.0.1:8202/kv?key=student-42'
 ```
 
+For a write that you may retry, choose a unique `X-Request-ID` and reuse it
+with the exact same operation, key, and value:
+
+```bash
+curl -X PUT 'http://127.0.0.1:8200/kv?key=student-42' \
+  -H 'Content-Type: application/json' -H 'X-Request-ID: example-write-1' \
+  -d '{"value":"Tanisha"}'
+```
+
+You can send the same request to another entry node if the response was lost.
+The original result, including its version, is returned without applying the
+write twice. Reusing an ID with different content returns HTTP 400. When the
+header is omitted, the server creates an ID and includes it in a successful
+response; for retries after a lost response, supply your own ID from the start.
+
 To observe migration, put several keys before starting the next node, then
 query `/state` on each node to see its `record_count`. Once the ring converges,
 reads through every node return the same values. During a handoff, writes to
@@ -89,7 +108,14 @@ Backups and primaries are all in memory; this is not restart durability, and
 simultaneous failures or network partitions are outside the tested guarantee.
 The current implementation sends the owner's full record snapshot to its
 successor after each write and maintenance pass. This keeps the first version
-simple, but costs more bandwidth as the number of records grows.
+simple, but costs more bandwidth as the number of records grows. The request-ID
+history is also kept in memory without a size limit in this prototype.
+
+A join token can be queried at `/handoff/status?token=...` and finishing the
+same token twice is safe. An unfinished transfer expires after 10 seconds;
+the old owner keeps its records and resumes requests. A graceful `/leave`
+that fails partway keeps writes frozen and can be called again to finish.
+Membership changes still assume a connected network and one change at a time.
 
 Run a repeatable routing comparison (successor-only versus fingers):
 
@@ -125,7 +151,7 @@ at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
 1. Replace full-snapshot replication on each write with per-record updates and
    periodic reconciliation.
-2. Make join/leave transactions resumable after partial network failures and
-   define request IDs for safe retries.
+2. Persist request IDs and handoff state, and bound the deduplication history
+   without allowing old retries to apply twice.
 3. Add durable local storage, if process restart survival is desired.
 4. Test concurrent joins, partitions, and larger failure combinations.
