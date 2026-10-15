@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -50,6 +51,42 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(restarted.operate("put", "durable", "hello", "retry-me"), result)
             self.assertEqual(restarted.snapshot()["records"]["durable"]["version"], 1)
             restarted._db.close()
+
+    def test_write_updates_only_its_record_and_request_rows(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(6, 38, db_path=str(Path(directory) / "node.sqlite3"))
+            store.operate("put", "one", "first", "one-request")
+            statements = []
+            store._db.set_trace_callback(statements.append)
+            store.operate("put", "two", "second", "two-request")
+            store._db.set_trace_callback(None)
+            sql = "\n".join(statements).upper()
+            self.assertIn("INSERT INTO PRIMARY_RECORDS", sql)
+            self.assertIn("INSERT INTO REQUEST_RESULTS", sql)
+            self.assertNotIn("DELETE FROM PRIMARY_RECORDS", sql)
+            self.assertNotIn("DELETE FROM REPLICA_RECORDS", sql)
+            self.assertEqual(store.operate("get", "one")["value"], "first")
+            store._db.close()
+
+    def test_previous_database_format_is_migrated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "node.sqlite3")
+            old_state = {
+                "bits": 6, "owner_id": 38, "generation": 1,
+                "records": {"saved": {"value": "before-upgrade", "version": 1}},
+                "requests": {}, "replicas": {}, "replica_generations": {},
+                "replica_requests": {}, "pending": None, "redirects": [], "completed": [],
+            }
+            db = sqlite3.connect(path)
+            with db:
+                db.execute("CREATE TABLE state (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+                db.execute("INSERT INTO state VALUES (1, ?)", (json.dumps(old_state),))
+            db.close()
+            migrated = Store(6, 38, db_path=path)
+            self.assertEqual(migrated.operate("get", "saved")["value"], "before-upgrade")
+            self.assertIsNone(migrated._db.execute(
+                "SELECT name FROM sqlite_master WHERE name = 'state'").fetchone())
+            migrated._db.close()
 
     def test_retry_window_expires_without_dropping_record(self):
         with tempfile.TemporaryDirectory() as directory:

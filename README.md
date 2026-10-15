@@ -125,9 +125,11 @@ partitions are outside the tested guarantee.
 The current implementation sends the owner's full record snapshot to its
 successor after each write and maintenance pass. This keeps the first version
 simple, but costs more bandwidth as the number of records grows. The request-ID
-history is pruned after its retry window. SQLite persistence currently writes
-the node's complete state after each change, so it is intended for learning
-and small rings rather than large datasets.
+history is pruned after its retry window. SQLite stores records and request
+results in separate tables and commits the two changed rows together on an
+ordinary write. Backups still receive full owner snapshots over HTTP, and
+membership transfers still rewrite larger groups of database rows. Existing
+SQLite files from the previous single-snapshot format migrate when opened.
 
 A join token can be queried at `/handoff/status?token=...` and finishing the
 same token twice is safe. An unfinished transfer expires after 10 seconds;
@@ -169,6 +171,6 @@ at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
 1. Replace full-snapshot replication on each write with per-record updates and
    periodic reconciliation.
-2. Replace complete SQLite state rewrites with transactional record and request
-   tables; test restart during a live multi-node handoff.
+2. Test process restarts during a live multi-node handoff and strengthen
+   crash-recovery timing checks.
 3. Test concurrent joins, partitions, and larger failure combinations.
