@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+import json
 from uuid import uuid4
 
 from .network import NodeConfig, Peer, get_json, lookup, post_json
@@ -15,9 +16,12 @@ class MutableNode:
     """One peer's local routing state; no complete membership list is stored."""
 
     def __init__(self, self_peer: Peer, bits: int = 6, *, joining: bool = False,
-                 db_path: str | None = None, retry_window: float = 86400):
+                 db_path: str | None = None, retry_window: float = 86400,
+                 replication_mode: str = "delta"):
         if not 1 <= bits <= 256 or not 0 <= self_peer.identifier < (1 << bits):
             raise ValueError("invalid identifier width or node identifier")
+        if replication_mode not in ("delta", "full"):
+            raise ValueError("replication mode must be delta or full")
         self.self_peer = self_peer
         self.bits = bits
         self._lock = threading.RLock()
@@ -25,6 +29,9 @@ class MutableNode:
         self._seeded_successor: Peer | None = None
         self._last_replica_sync = 0.0
         self._reconcile_interval = 5.0
+        self._replication_mode = replication_mode
+        self._replication_bytes = 0
+        self._replication_messages = {"full": 0, "delta": 0}
         self._successor = self_peer
         self._successors = [self_peer]
         self._predecessor: Peer | None = None
@@ -72,10 +79,10 @@ class MutableNode:
             if action in ("put", "delete") and "redirect" not in result:
                 successor = self.snapshot().successor
                 if successor != self.self_peer:
-                    if self._seeded_successor != successor:
+                    if self._replication_mode == "full" or self._seeded_successor != successor:
                         self.sync_replica()
                     else:
-                        response = post_json(f"{successor.url}/replica/update", {
+                        response = self._send_replica(successor, "update", {
                             "owner_id": self.self_peer.identifier,
                             "update": self.store.replication_update(request_id),
                         })
@@ -83,11 +90,22 @@ class MutableNode:
                             self.sync_replica()
             return result
 
+    def _send_replica(self, successor: Peer, kind: str, body: dict) -> dict:
+        self._replication_bytes += len(json.dumps(body).encode("utf-8"))
+        self._replication_messages["full" if kind == "sync" else "delta"] += 1
+        return post_json(f"{successor.url}/replica/{kind}", body)
+
+    def replication_stats(self) -> dict:
+        with self._replication_lock:
+            return {"mode": self._replication_mode, "bytes_sent": self._replication_bytes,
+                    "full_messages": self._replication_messages["full"],
+                    "delta_messages": self._replication_messages["delta"]}
+
     def sync_replica(self) -> None:
         with self._replication_lock:
             successor = self.snapshot().successor
             if successor != self.self_peer:
-                post_json(f"{successor.url}/replica/sync", {
+                self._send_replica(successor, "sync", {
                     "owner_id": self.self_peer.identifier,
                     "snapshot": self.store.snapshot(),
                 })

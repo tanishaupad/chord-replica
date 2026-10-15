@@ -1,4 +1,4 @@
-"""Measure time until reads recover after one abrupt node failure."""
+"""Measure recovery after one failure; characterize two adjacent failures."""
 
 import argparse
 import json
@@ -29,6 +29,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Measure Chord single-crash recovery")
     parser.add_argument("--base-port", type=int, default=8600)
     parser.add_argument("--keys", type=int, default=8)
+    parser.add_argument("--fail-count", type=int, choices=(1, 2), default=1,
+                        help="kill the owner, or the owner and its backup")
     args = parser.parse_args()
     if args.keys < 1:
         parser.error("--keys must be positive")
@@ -54,7 +56,8 @@ def main() -> None:
                 and state["predecessor"] is not None
                 and state["predecessor"]["identifier"] == ring.predecessor(state["self"]["identifier"])
                 for state in states
-            ) and [peer["identifier"] for peer in states[0]["successors"]][:2] == [17, 38]
+            ) and [peer["identifier"] for peer in states[0]["successors"]][:args.fail_count + 1] == (
+                [17, 38] if args.fail_count == 1 else [17, 38, 52])
 
         wait_for(stable, 8, "initial ring convergence")
         keys = []
@@ -70,16 +73,21 @@ def main() -> None:
                               headers={"Content-Type": "application/json"}, method="PUT")
             with urlopen(request, timeout=2):
                 pass
-        processes[1].kill()
-        processes[1].wait(timeout=3)
+        failed_indexes = (1,) if args.fail_count == 1 else (1, 2)
+        for failed_index in failed_indexes:
+            processes[failed_index].kill()
+            processes[failed_index].wait(timeout=3)
         started = time.perf_counter()
-        survivors = [peers[index] for index in (0, 2, 3)]
+        survivors = [peer for index, peer in enumerate(peers) if index not in failed_indexes]
         surviving_ring = Ring([peer.identifier for peer in survivors])
 
-        def recovered() -> bool:
+        def routing_recovered() -> bool:
             states = [get_json(f"{peer.url}/state", timeout=0.3) for peer in survivors]
-            if not all(state["successor"]["identifier"] == surviving_ring.successor(state["self"]["identifier"])
-                       for state in states):
+            return all(state["successor"]["identifier"] == surviving_ring.successor(
+                state["self"]["identifier"]) for state in states)
+
+        def recovered() -> bool:
+            if not routing_recovered():
                 return False
             for peer in survivors:
                 for key in keys:
@@ -87,8 +95,27 @@ def main() -> None:
                         return False
             return True
 
-        wait_for(recovered, 10, "all survivor reads")
-        print(json.dumps({"failed_node": 17, "survivors": 3, "keys": len(keys),
+        if args.fail_count == 1:
+            wait_for(recovered, 10, "all survivor reads")
+            recovered_keys = len(keys)
+            routing_converged = True
+        else:
+            try:
+                wait_for(routing_recovered, 5, "survivor routing")
+                routing_converged = True
+            except RuntimeError:
+                routing_converged = False
+            recovered_keys = 0
+            for key in keys:
+                try:
+                    if get_json(f"{survivors[0].url}/kv?key={quote(key)}", timeout=0.3)["value"] == key:
+                        recovered_keys += 1
+                except OSError:
+                    pass
+        print(json.dumps({"failed_nodes": [peers[index].identifier for index in failed_indexes],
+                          "survivors": len(survivors), "keys": len(keys),
+                          "recovered_keys": recovered_keys,
+                          "routing_converged": routing_converged,
                           "recovery_ms": round((time.perf_counter() - started) * 1000, 3)}))
     finally:
         for process in processes:

@@ -200,6 +200,7 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                         state["predecessor"] = predecessor.to_dict() if predecessor else None
                         state["record_count"] = node.store.count()
                         state["replica_count"] = node.store.replica_count()
+                        state["replication"] = node.replication_stats()
                     self.send_json(200, state)
                     return
                 if parsed.path == "/predecessor" and hasattr(node, "predecessor"):

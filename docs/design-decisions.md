@@ -51,6 +51,13 @@ records at once. The generation check is a guard against missing updates; it
 is not a consensus protocol. A timed-out write has an uncertain outcome, so
 the client should retry with the same request ID.
 
+The node exposes replication payload bytes and full/delta message counts in
+`/state`. `--replication-mode full` retains the previous write path solely for
+repeatable comparisons; `delta` remains the default. The benchmark runs the
+same keys and values through each mode and reports client-observed write
+latency and the owner's JSON replication payload bytes. This measures local
+transport cost, not packet overhead or wide-area performance.
+
 ## Storage and transport
 
 | Decision | Why | Cost or limit |
@@ -64,8 +71,13 @@ the client should retry with the same request ID.
 
 The reference `Ring` model checks ownership and routing. Integration tests
 start separate HTTP node processes and exercise joins, leaves, retries,
-single-node crashes, backup promotion, and SQLite restart. The recovery
-benchmark measures how long a four-node ring takes to serve reads after one
-node is killed. These tests support the stated single-failure behavior after
-convergence; they do not establish safety under partitions, concurrent joins,
-or multiple simultaneous crashes. Those scenarios are future work.
+single-node crashes, backup promotion, and SQLite restart. A live test kills
+and restarts a backup, makes concurrent acknowledged writes, then kills the
+owner and checks every key and a retried request ID. The recovery benchmark
+measures how long a four-node ring takes to serve reads after one node is
+killed. It also characterizes an adjacent owner-and-backup failure without
+asserting data survival: both copies of that owner's keys can be lost. These
+tests support the stated single-failure behavior after convergence; they do
+not establish safety under partitions, concurrent joins, or two simultaneous
+failures. More replicas and an explicit acknowledgment policy would be needed
+to promise survival of two adjacent failures.

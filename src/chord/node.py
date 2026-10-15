@@ -20,6 +20,8 @@ def main() -> None:
     parser.add_argument("--db", type=Path, help="SQLite file for durable node data")
     parser.add_argument("--retry-window", type=float, default=86400,
                         help="seconds to remember write request IDs (default: 86400)")
+    parser.add_argument("--replication-mode", choices=("delta", "full"), default="delta",
+                        help="delta is the normal protocol; full preserves the old path for benchmarks")
     args = parser.parse_args()
     if args.config is not None:
         if args.id is not None or args.join is not None or args.db is not None:
@@ -31,7 +33,8 @@ def main() -> None:
         node = MutableNode(Peer(args.id, f"http://{args.host}:{args.port}"), args.bits,
                            joining=args.join is not None,
                            db_path=str(args.db) if args.db else None,
-                           retry_window=args.retry_window)
+                           retry_window=args.retry_window,
+                           replication_mode=args.replication_mode)
     serve(node, args.host, args.port, join=args.join, interval=args.interval)
 
 

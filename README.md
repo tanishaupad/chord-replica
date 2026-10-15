@@ -31,6 +31,8 @@ The reasons behind the protocol and storage choices are kept in
   configurable retry window, including after a join handoff or backup promotion.
 - Join handoffs use reusable tokens and a 10-second lease. An interrupted
   transfer can resume; an abandoned one unfreezes the source's keys.
+- A live two-node restart test checks that a returning backup catches up, then
+  survives the owner's crash after concurrent acknowledged writes.
 
 The `Ring` class deliberately has a complete node list so tests can calculate
 the correct answer. Networked nodes hold local neighbor, successor-list, finger,
@@ -118,7 +120,7 @@ To leave gracefully, send `POST /leave` to a live node. It transfers its records
 and then exits. To simulate an abrupt failure, kill a node process; the ring
 should repair and the next successor should serve completed writes after a
 short convergence period. `/state` includes `successors`, `record_count`, and
-`replica_count` for inspection.
+`replica_count`, and replication byte/message counters for inspection.
 
 The first replication policy uses two copies: a primary and a copy on its
 successor. After membership converges, a completed write has received an
@@ -148,14 +150,29 @@ Run a repeatable routing comparison (successor-only versus fingers):
 PYTHONPATH=src python3 -m chord.bench --sizes 4 8 16 32 --samples 100 > lookup-results.csv
 ```
 
-Measure recovery time for one local crash:
+Measure recovery after one local crash, or characterize the limit when an
+owner and its backup fail together:
 
 ```bash
-PYTHONPATH=src python3 -m chord.recovery_bench --keys 8
+PYTHONPATH=src python3 -m chord.recovery_bench --keys 8 --fail-count 1
+PYTHONPATH=src python3 -m chord.recovery_bench --keys 8 --fail-count 2 --base-port 8610
 ```
 
-These measurements use local processes and loopback HTTP. Repeat runs before
-drawing conclusions; they do not represent wide-area latency.
+Compare the old full-snapshot write path against the default delta path on
+the same 100-key workload:
+
+```bash
+PYTHONPATH=src python3 -m chord.write_bench --keys 100 --value-bytes 100
+```
+
+The comparison reports median and 95th-percentile write latency, plus actual
+JSON replication payload bytes sent by the owner. In one local run, full
+snapshots sent 2,115,807 bytes and deltas sent 50,501 bytes (about 42 times
+less). The measurements use local processes and loopback HTTP; repeat runs
+before drawing conclusions, and do not treat these times as wide-area latency.
+With two adjacent failures, the four-node experiment can lose keys because
+both copies are gone; `recovered_keys` reports what was observed rather than
+promising recovery.
 
 The default ring has 64 identifiers (`--bits 6`). Set the same `--bits` on all
 live nodes if you choose another size. Node identifiers must be unique.
@@ -176,6 +193,6 @@ at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
 1. Test process restarts during a live multi-node handoff and strengthen
    crash-recovery timing checks.
-2. Test concurrent joins, partitions, and larger failure combinations.
-3. Benchmark write latency and bytes transferred against the prior
-   full-snapshot protocol.
+2. Test concurrent joins and network partitions.
+3. If surviving two adjacent failures becomes a goal, increase the replication
+   factor and revise the write-acknowledgment policy.
