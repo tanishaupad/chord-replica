@@ -38,6 +38,7 @@ class NodeConfig:
     successor: Peer
     fingers: tuple[Peer, ...]
     bits: int
+    successors: tuple[Peer, ...] = ()
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "NodeConfig":
@@ -46,6 +47,7 @@ class NodeConfig:
             successor=Peer.from_dict(data["successor"]),
             fingers=tuple(Peer.from_dict(finger) for finger in data["fingers"]),
             bits=int(data["bits"]),
+            successors=tuple(Peer.from_dict(peer) for peer in data.get("successors", [])),
         )
         modulus = 1 << config.bits
         if not 1 <= config.bits <= 256 or len(config.fingers) != config.bits:
@@ -64,6 +66,7 @@ class NodeConfig:
             "successor": self.successor.to_dict(),
             "fingers": [finger.to_dict() for finger in self.fingers],
             "bits": self.bits,
+            "successors": [peer.to_dict() for peer in self.successors],
         }
 
 
@@ -157,7 +160,7 @@ def data_operation(node: Any, action: str, key: str, value: str | None = None) -
         seen.add(current.identifier)
         try:
             response = (
-                node.store.operate(action, key, value)
+                node.operate_record(action, key, value)
                 if current == config.self_peer
                 else post_json(f"{current.url}/record", {"action": action, "key": key, "value": value})
             )
@@ -184,6 +187,7 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                         predecessor = node.predecessor()
                         state["predecessor"] = predecessor.to_dict() if predecessor else None
                         state["record_count"] = node.store.count()
+                        state["replica_count"] = node.store.replica_count()
                     self.send_json(200, state)
                     return
                 if parsed.path == "/predecessor" and hasattr(node, "predecessor"):
@@ -219,7 +223,7 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                     node.notify(Peer.from_dict(body["peer"]))
                     result = {"status": "ok"}
                 elif self.path == "/record":
-                    result = node.store.operate(body["action"], body["key"], body.get("value"))
+                    result = node.operate_record(body["action"], body["key"], body.get("value"))
                 elif self.path == "/handoff/begin":
                     result = node.begin_handoff(Peer.from_dict(body["peer"]))
                 elif self.path == "/handoff/finish":
@@ -227,6 +231,22 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                     result = {"status": "ok"}
                 elif self.path == "/handoff/abort":
                     node.store.abort_handoff(body["token"])
+                    result = {"status": "ok"}
+                elif self.path == "/depart/absorb":
+                    node.store.install(body["records"])
+                    node.sync_replica()
+                    result = {"status": "ok"}
+                elif self.path == "/depart/predecessor":
+                    node.set_predecessor(Peer.from_dict(body["peer"]))
+                    result = {"status": "ok"}
+                elif self.path == "/depart/successor":
+                    node.set_successor(Peer.from_dict(body["peer"]))
+                    result = {"status": "ok"}
+                elif self.path == "/leave":
+                    node.leave()
+                    result = {"status": "leaving"}
+                elif self.path == "/replica/sync":
+                    node.store.sync_replica(body["owner_id"], body["snapshot"])
                     result = {"status": "ok"}
                 else:
                     self.send_json(404, {"error": "unknown endpoint"})
@@ -305,8 +325,11 @@ def serve(node: Any, host: str, port: int, *, join: str | None = None, interval:
             stop = threading.Event()
             maintenance = threading.Thread(target=node.maintenance_loop, args=(stop, interval), daemon=True)
             maintenance.start()
-        while True:
-            time.sleep(1)
+        if hasattr(node, "stop_requested"):
+            node.stop_requested.wait()
+        else:
+            while True:
+                time.sleep(1)
     finally:
         if stop is not None:
             stop.set()

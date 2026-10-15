@@ -15,13 +15,17 @@ model that can serve as an oracle for the networked implementation.
   predecessor checks, and incremental finger refresh.
 - In-memory string key/value operations (`PUT`, `GET`, `DELETE`) through any
   node, with affected records handed to a joining node.
+- Graceful leave transfers primary records to the successor and reconnects
+  the immediate neighbors.
+- One successor keeps a backup copy of each owner's records. A successor list
+  helps repair routing after a crash, and the surviving successor promotes
+  the failed predecessor's backup records.
+- Versioned deletion markers prevent an older backup from reviving a key.
 
 The `Ring` class deliberately has a complete node list so tests can calculate
-the correct answer. Networked nodes hold only local successor and finger state.
-The current network handles planned joins, including record movement. Graceful
-leaves, abrupt successor failures, replication, and restart durability are later
-milestones. Values exist only in process memory; stop the processes and they
-are lost.
+the correct answer. Networked nodes hold local neighbor, successor-list, finger,
+and record state. Nodes can join, leave gracefully, and recover after a tested
+single-node crash. Values remain in memory and are lost if every copy is stopped.
 
 Run tests from the repository root:
 
@@ -71,6 +75,37 @@ query `/state` on each node to see its `record_count`. Once the ring converges,
 reads through every node return the same values. During a handoff, writes to
 the affected range may return HTTP 503; retry them shortly afterward.
 
+To leave gracefully, send `POST /leave` to a live node. It transfers its records
+and then exits. To simulate an abrupt failure, kill a node process; the ring
+should repair and the next successor should serve completed writes after a
+short convergence period. `/state` includes `successors`, `record_count`, and
+`replica_count` for inspection.
+
+The first replication policy uses two copies: a primary and a copy on its
+successor. After membership converges, a completed write has received an
+acknowledgement from that backup when at least two nodes are present. During failover, operations can return
+HTTP 503 and should be retried. A timed-out write has an uncertain outcome.
+Backups and primaries are all in memory; this is not restart durability, and
+simultaneous failures or network partitions are outside the tested guarantee.
+The current implementation sends the owner's full record snapshot to its
+successor after each write and maintenance pass. This keeps the first version
+simple, but costs more bandwidth as the number of records grows.
+
+Run a repeatable routing comparison (successor-only versus fingers):
+
+```bash
+PYTHONPATH=src python3 -m chord.bench --sizes 4 8 16 32 --samples 100 > lookup-results.csv
+```
+
+Measure recovery time for one local crash:
+
+```bash
+PYTHONPATH=src python3 -m chord.recovery_bench --keys 8
+```
+
+These measurements use local processes and loopback HTTP. Repeat runs before
+drawing conclusions; they do not represent wide-area latency.
+
 The default ring has 64 identifiers (`--bits 6`). Set the same `--bits` on all
 live nodes if you choose another size. Node identifiers must be unique.
 
@@ -86,8 +121,11 @@ Save each `config.to_dict()` as JSON, then start each process with
 `PYTHONPATH=src python3 -m chord.node config.json --port PORT`. Query any node
 at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
-## Next milestones
+## Improvements to evaluate next
 
-1. Add graceful leave and explicit retry behavior during membership changes.
-2. Add successor lists, replicated records, and crash recovery.
-3. Measure lookup hops, latency, and recovery time.
+1. Replace full-snapshot replication on each write with per-record updates and
+   periodic reconciliation.
+2. Make join/leave transactions resumable after partial network failures and
+   define request IDs for safe retries.
+3. Add durable local storage, if process restart survival is desired.
+4. Test concurrent joins, partitions, and larger failure combinations.

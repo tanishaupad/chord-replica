@@ -19,14 +19,18 @@ class MutableNode:
         self.bits = bits
         self._lock = threading.RLock()
         self._successor = self_peer
+        self._successors = [self_peer]
         self._predecessor: Peer | None = None
         self._fingers = [self_peer] * bits
         self._next_finger = 1 if bits > 1 else 0
+        self._leaving = False
+        self.stop_requested = threading.Event()
         self.store = Store(bits, self_peer.identifier)
 
     def snapshot(self) -> NodeConfig:
         with self._lock:
-            return NodeConfig(self.self_peer, self._successor, tuple(self._fingers), self.bits)
+            return NodeConfig(self.self_peer, self._successor, tuple(self._fingers),
+                              self.bits, tuple(self._successors))
 
     def predecessor(self) -> Peer | None:
         with self._lock:
@@ -36,6 +40,52 @@ class MutableNode:
         with self._lock:
             self._successor = peer
             self._fingers[0] = peer
+            self._successors = [peer] + [candidate for candidate in self._successors
+                                         if candidate not in (peer, self.self_peer)][:2]
+
+    def operate_record(self, action: str, key: str, value: str | None = None) -> dict:
+        with self._lock:
+            if self._leaving:
+                raise RuntimeError("node is leaving; retry shortly")
+        result = self.store.operate(action, key, value)
+        if action in ("put", "delete") and "redirect" not in result:
+            self.sync_replica()
+        return result
+
+    def sync_replica(self) -> None:
+        successor = self.snapshot().successor
+        if successor != self.self_peer:
+            post_json(f"{successor.url}/replica/sync", {
+                "owner_id": self.self_peer.identifier,
+                "snapshot": self.store.snapshot(),
+            })
+
+    def set_predecessor(self, peer: Peer) -> None:
+        with self._lock:
+            self._predecessor = peer
+
+    def leave(self) -> None:
+        """Hand primary records to the successor before unlinking this peer."""
+        with self._lock:
+            if self._leaving:
+                raise RuntimeError("node is already leaving")
+            if self.store.has_pending_handoff():
+                raise RuntimeError("a join handoff is in progress")
+            self._leaving = True
+            successor = self._successor
+            predecessor = self._predecessor
+        try:
+            if successor != self.self_peer:
+                if predecessor is None:
+                    raise RuntimeError("predecessor is not known; retry shortly")
+                post_json(f"{successor.url}/depart/absorb", {"records": self.store.export()})
+                post_json(f"{successor.url}/depart/predecessor", {"peer": predecessor.to_dict()})
+                post_json(f"{predecessor.url}/depart/successor", {"peer": successor.to_dict()})
+        except Exception:
+            with self._lock:
+                self._leaving = False
+            raise
+        self.stop_requested.set()
 
     def notify(self, candidate: Peer) -> None:
         if candidate.identifier == self.self_peer.identifier:
@@ -80,6 +130,7 @@ class MutableNode:
             post_json(f"{successor.url}/notify", {"peer": self.self_peer.to_dict()})
         except OSError:
             pass
+        self.sync_replica()
 
     def begin_handoff(self, joining: Peer) -> dict:
         with self._lock:
@@ -91,6 +142,7 @@ class MutableNode:
         return self.store.begin_handoff(start, joining)
 
     def stabilize(self) -> None:
+        self.check_successor()
         with self._lock:
             successor = self._successor
             predecessor = self._predecessor
@@ -110,6 +162,60 @@ class MutableNode:
                 self.set_successor(candidate)
                 successor = candidate
         post_json(f"{successor.url}/notify", {"peer": self.self_peer.to_dict()})
+        state = get_json(f"{successor.url}/state")
+        following = [Peer.from_dict(peer) for peer in state.get("successors", [])]
+        if not following:
+            following = [Peer.from_dict(state["successor"])]
+        with self._lock:
+            if self._successor == successor:
+                ordered = [successor] + following
+                self._successors = []
+                for peer in ordered:
+                    if peer != self.self_peer and peer not in self._successors:
+                        self._successors.append(peer)
+                    if len(self._successors) >= 3:
+                        break
+        self.sync_replica()
+
+    def check_successor(self) -> None:
+        with self._lock:
+            successor = self._successor
+            candidates = list(self._successors)
+        if successor == self.self_peer:
+            return
+        try:
+            get_json(f"{successor.url}/health", timeout=0.3)
+            return
+        except OSError:
+            pass
+        for candidate in candidates:
+            if candidate in (self.self_peer, successor):
+                continue
+            try:
+                get_json(f"{candidate.url}/health", timeout=0.3)
+                self.set_successor(candidate)
+                with self._lock:
+                    self._successors = [peer for peer in self._successors if peer != successor]
+                return
+            except OSError:
+                continue
+        if self.predecessor() == successor:
+            self.set_successor(self.self_peer)
+            with self._lock:
+                self._successors = [self.self_peer]
+            return
+        raise RuntimeError("no live successor is known")
+
+    def check_fingers(self) -> None:
+        config = self.snapshot()
+        for finger in set(config.fingers):
+            if finger in (self.self_peer, config.successor):
+                continue
+            try:
+                get_json(f"{finger.url}/health", timeout=0.2)
+            except OSError:
+                with self._lock:
+                    self._fingers = [config.successor if item == finger else item for item in self._fingers]
 
     def fix_finger(self) -> None:
         if self.bits == 1:
@@ -132,10 +238,19 @@ class MutableNode:
             with self._lock:
                 if self._predecessor == predecessor:
                     self._predecessor = None
+            self.store.promote_replica(predecessor.identifier)
+            try:
+                self.sync_replica()
+            except OSError:
+                pass
 
     def maintenance_loop(self, stop: threading.Event, interval: float) -> None:
         while not stop.wait(interval):
-            for action in (self.stabilize, self.fix_finger, self.check_predecessor):
+            with self._lock:
+                if self._leaving:
+                    continue
+            for action in (self.check_successor, self.check_predecessor,
+                           self.check_fingers, self.stabilize, self.fix_finger):
                 try:
                     action()
                 except (OSError, RuntimeError, ValueError):

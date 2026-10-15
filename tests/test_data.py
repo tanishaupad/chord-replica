@@ -32,6 +32,20 @@ def key_url(peer, key):
 
 
 class StoreTests(unittest.TestCase):
+    def test_replica_ignores_older_snapshot_and_keeps_tombstone(self):
+        store = Store(6, 38)
+        store.sync_replica(17, {"generation": 2, "records": {
+            "deleted": {"value": None, "version": 2},
+            "live": {"value": "new", "version": 2},
+        }})
+        store.sync_replica(17, {"generation": 1, "records": {
+            "deleted": {"value": "old", "version": 1},
+            "live": {"value": "old", "version": 1},
+        }})
+        store.promote_replica(17)
+        self.assertFalse(store.operate("get", "deleted")["found"])
+        self.assertEqual(store.operate("get", "live")["value"], "new")
+
     def test_handoff_freezes_range_then_redirects(self):
         store = Store(6, 38)
         inside = next(f"key-{i}" for i in range(1000) if 17 < hash_identifier(f"key-{i}", 6) <= 29)
@@ -39,7 +53,7 @@ class StoreTests(unittest.TestCase):
         store.operate("put", inside, "moved")
         store.operate("put", outside, "stays")
         transfer = store.begin_handoff(17, Peer(29, "http://127.0.0.1:9999"))
-        self.assertEqual(transfer["records"], {inside: "moved"})
+        self.assertEqual(transfer["records"], {inside: {"value": "moved", "version": 1}})
         with self.assertRaises(RuntimeError):
             store.operate("put", inside, "new")
         self.assertEqual(store.operate("get", outside)["value"], "stays")
@@ -106,9 +120,189 @@ class StoreTests(unittest.TestCase):
                     get_json(key_url(entry, moved))
                 self.assertEqual(missing.exception.code, 404)
                 missing.exception.close()
+            expected.pop(moved)
+            request_json(f"{peers[1].url}/leave", "POST", {})
+            deadline = time.monotonic() + 8
+            survivors = [peers[index] for index in (0, 2, 3)]
+            remaining_ring = Ring([peer.identifier for peer in survivors])
+            while True:
+                try:
+                    states = [get_json(f"{peer.url}/state", timeout=0.2) for peer in survivors]
+                    if all(
+                        state["successor"]["identifier"] == remaining_ring.successor(state["self"]["identifier"])
+                        and state["predecessor"]["identifier"] == remaining_ring.predecessor(state["self"]["identifier"])
+                        and [finger["identifier"] for finger in state["fingers"]]
+                        == list(remaining_ring.fingers(state["self"]["identifier"]))
+                        for state in states
+                    ):
+                        break
+                except (OSError, TypeError):
+                    pass
+                if time.monotonic() >= deadline:
+                    self.fail("ring did not converge after graceful leave")
+                time.sleep(0.05)
+            for entry in survivors:
+                for key, value in expected.items():
+                    with self.subTest(after_leave=entry.identifier, key=key):
+                        result = get_json(key_url(entry, key))
+                        self.assertEqual(result["value"], value)
+                        self.assertEqual(result["owner"]["identifier"], remaining_ring.owner(hash_identifier(key, 6)))
+            self.assertEqual(sum(state["record_count"] for state in states), len(expected))
         finally:
             for process in processes:
                 process.terminate()
+            for process in processes:
+                try:
+                    process.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+
+    def test_completed_writes_survive_one_abrupt_failure(self):
+        ids = [5, 17, 38, 52]
+        ports = [free_port() for _ in ids]
+        peers = [Peer(node, f"http://127.0.0.1:{port}") for node, port in zip(ids, ports)]
+        processes = []
+        try:
+            for index, peer in enumerate(peers):
+                command = [sys.executable, "-m", "chord.node", "--id", str(peer.identifier),
+                           "--port", str(ports[index]), "--interval", "0.05"]
+                if index:
+                    command += ["--join", peers[index - 1].url]
+                processes.append(subprocess.Popen(command, env={**os.environ, "PYTHONPATH": "src"},
+                                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+                deadline = time.monotonic() + 8
+                while True:
+                    try:
+                        get_json(f"{peer.url}/health", timeout=0.2)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            self.fail(f"node {peer.identifier} did not start")
+                        time.sleep(0.03)
+            ring = Ring(ids)
+            deadline = time.monotonic() + 8
+            while True:
+                try:
+                    states = [get_json(f"{peer.url}/state", timeout=0.2) for peer in peers]
+                    if all(
+                        state["successor"]["identifier"] == ring.successor(state["self"]["identifier"])
+                        and state["predecessor"] is not None
+                        and state["predecessor"]["identifier"] == ring.predecessor(state["self"]["identifier"])
+                        for state in states
+                    ) and [peer["identifier"] for peer in states[0]["successors"]][:2] == [17, 38]:
+                        break
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    self.fail("ring or successor list did not converge before failure")
+                time.sleep(0.05)
+            keys_by_owner = {node: [] for node in ids}
+            for index in range(1000):
+                key = f"crash-{index}"
+                owner = ring.owner(hash_identifier(key, 6))
+                if len(keys_by_owner[owner]) < 3:
+                    keys_by_owner[owner].append(key)
+                if all(len(keys) == 3 for keys in keys_by_owner.values()):
+                    break
+            expected = {key: f"value-{key}" for keys in keys_by_owner.values() for key in keys}
+            for key, value in expected.items():
+                request_json(key_url(peers[0], key), "PUT", {"value": value})
+            deleted = keys_by_owner[17][0]
+            request_json(key_url(peers[2], deleted), "DELETE")
+            del expected[deleted]
+            self.assertGreater(get_json(f"{peers[2].url}/state")["replica_count"], 0)
+            processes[1].kill()
+            processes[1].wait(timeout=3)
+            survivors = [peers[index] for index in (0, 2, 3)]
+            remaining_ring = Ring([peer.identifier for peer in survivors])
+            deadline = time.monotonic() + 8
+            while True:
+                try:
+                    states = [get_json(f"{peer.url}/state", timeout=0.2) for peer in survivors]
+                    if all(
+                        state["successor"]["identifier"] == remaining_ring.successor(state["self"]["identifier"])
+                        and state["predecessor"] is not None
+                        and state["predecessor"]["identifier"] == remaining_ring.predecessor(state["self"]["identifier"])
+                        and [finger["identifier"] for finger in state["fingers"]]
+                        == list(remaining_ring.fingers(state["self"]["identifier"]))
+                        for state in states
+                    ):
+                        break
+                except OSError:
+                    pass
+                if time.monotonic() >= deadline:
+                    self.fail("ring did not recover after abrupt failure")
+                time.sleep(0.05)
+            for entry in survivors:
+                for key, value in expected.items():
+                    with self.subTest(after_crash=entry.identifier, key=key):
+                        result = get_json(key_url(entry, key))
+                        self.assertEqual(result["value"], value)
+                        self.assertEqual(result["owner"]["identifier"], remaining_ring.owner(hash_identifier(key, 6)))
+                with self.assertRaises(HTTPError) as missing:
+                    get_json(key_url(entry, deleted))
+                self.assertEqual(missing.exception.code, 404)
+                missing.exception.close()
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.terminate()
+            for process in processes:
+                try:
+                    process.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate()
+
+    def test_two_node_ring_recovers_as_singleton(self):
+        ids = [5, 38]
+        ports = [free_port() for _ in ids]
+        peers = [Peer(node, f"http://127.0.0.1:{port}") for node, port in zip(ids, ports)]
+        processes = []
+        try:
+            for index, peer in enumerate(peers):
+                command = [sys.executable, "-m", "chord.node", "--id", str(peer.identifier),
+                           "--port", str(ports[index]), "--interval", "0.05"]
+                if index:
+                    command += ["--join", peers[0].url]
+                processes.append(subprocess.Popen(command, env={**os.environ, "PYTHONPATH": "src"},
+                                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+                deadline = time.monotonic() + 5
+                while True:
+                    try:
+                        get_json(f"{peer.url}/health", timeout=0.2)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            self.fail("node did not start")
+                        time.sleep(0.03)
+            key = next(f"singleton-{i}" for i in range(1000)
+                       if Ring(ids).owner(hash_identifier(f"singleton-{i}", 6)) == 5)
+            deadline = time.monotonic() + 5
+            while True:
+                state = get_json(f"{peers[0].url}/state")
+                if state["successor"]["identifier"] == 38:
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail("two-node ring did not converge")
+                time.sleep(0.03)
+            request_json(key_url(peers[1], key), "PUT", {"value": "survives"})
+            processes[0].kill()
+            processes[0].wait(timeout=3)
+            deadline = time.monotonic() + 5
+            while True:
+                state = get_json(f"{peers[1].url}/state")
+                if state["successor"]["identifier"] == 38 and state["record_count"] == 1:
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail("survivor did not promote the replica")
+                time.sleep(0.03)
+            self.assertEqual(get_json(key_url(peers[1], key))["value"], "survives")
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.terminate()
             for process in processes:
                 try:
                     process.communicate(timeout=3)
