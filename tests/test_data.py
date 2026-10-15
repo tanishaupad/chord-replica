@@ -642,13 +642,17 @@ class StoreTests(unittest.TestCase):
                        if Ring(ids).owner(hash_identifier(f"singleton-{i}", 6)) == 5)
             deadline = time.monotonic() + 5
             while True:
-                state = get_json(f"{peers[0].url}/state")
-                if state["successor"]["identifier"] == 38:
+                states = [get_json(f"{peer.url}/state") for peer in peers]
+                if all(state["successor"]["identifier"] == ids[1 - index]
+                       and state["predecessor"] is not None
+                       and state["predecessor"]["identifier"] == ids[1 - index]
+                       for index, state in enumerate(states)):
                     break
                 if time.monotonic() >= deadline:
                     self.fail("two-node ring did not converge")
                 time.sleep(0.03)
             request_json(key_url(peers[1], key), "PUT", {"value": "survives"})
+            self.assertGreater(get_json(f"{peers[1].url}/state")["replica_count"], 0)
             processes[0].kill()
             processes[0].wait(timeout=3)
             deadline = time.monotonic() + 5

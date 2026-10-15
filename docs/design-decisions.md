@@ -21,7 +21,7 @@ The goal is a small, inspectable Chord implementation, not a production DHT.
 | Version records and represent deletion with a tombstone. | An older backup cannot revive a deleted value during promotion. | Tombstones are retained; garbage collection needs a separate safety policy. |
 | Keep one backup on the owner's successor. Wait for its acknowledgment before returning a successful write when at least two nodes exist. | A completed write can survive one owner crash after convergence. | One extra network round trip per write; simultaneous failures and partitions are outside the tested guarantee. A singleton has no backup. |
 | Use client-supplied `X-Request-ID` for safe retries. Keep the result for 24 hours by default and transfer it with its key. | A lost response can be retried without adding another version, even after a handoff or promotion. | The guarantee ends when the retry window expires; callers must use a unique ID and the same request body. |
-| Allow one join handoff at a time, freeze its key range, and use a reusable token with a 10-second lease. | The source cannot accept writes that a joining node would miss; interrupted transfers can resume or expire. | Writes in that range can temporarily return 503; concurrent joins are not supported. |
+| Allow one join handoff per source at a time, freeze its key range, and use a reusable token with a 10-second lease. | The source cannot accept writes that a joining node would miss; interrupted transfers can resume or expire. | Writes in that range can temporarily return 503; a competing join to the same source must retry. |
 | Freeze writes during graceful leave and retry its transfer if an HTTP step fails. | Avoids acknowledging new writes while neighbors are being rewired. | A failed leave can remain frozen until retried. |
 
 ## Replication protocol
@@ -84,6 +84,26 @@ measures how long a four-node ring takes to serve reads after one node is
 killed. It also characterizes an adjacent owner-and-backup failure without
 asserting data survival: both copies of that owner's keys can be lost. These
 tests support the stated single-failure behavior after convergence; they do
-not establish safety under partitions, concurrent joins, or two simultaneous
-failures. More replicas and an explicit acknowledgment policy would be needed
+not establish safety under arbitrary partitions, unrestricted concurrent joins,
+or two simultaneous failures. More replicas and an explicit acknowledgment policy would be needed
 to promise survival of two adjacent failures.
+
+Additional live fault tests now cover these cases:
+
+- A joining node is stopped after persisting transferred records but before
+  finishing its handoff in a three-node ring. It restarts with the same SQLite
+  file, resumes the source's token, and preserves values and retry results.
+- A second join aimed at that same source receives a controlled rejection
+  while the first handoff is pending; retrying it afterward succeeds. Two
+  simultaneous joins aimed at different sources also converge in the tested
+  five-node ring. This supports local handoff serialization, not arbitrary
+  concurrent membership changes.
+- A one-way fault on the replication endpoint makes a write return 503. Once
+  the link heals, retrying the same request ID produces one version and a
+  backed-up result. A broader one-way peer partition also heals and the ring
+  reconverges. In the two-node case, the isolated owner can mistake the peer
+  for a crash, become a singleton, and acknowledge a write with no backup.
+  This chooses availability during apparent singleton operation and explicitly
+  does **not** promise that such a write survives a subsequent owner failure
+  before reconciliation. A stricter policy would have to reject writes while
+  isolated, sacrificing write availability after a real peer crash.

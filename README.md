@@ -35,6 +35,8 @@ The reasons behind the protocol and storage choices are kept in
   survives the owner's crash after concurrent acknowledged writes.
 - A live join test restarts the source while a handoff is pending, then checks
   that the joining node finishes the transfer without losing data or retry IDs.
+- Adversarial tests restart a joining node in a larger ring, exercise competing
+  and nonconflicting simultaneous joins, and interrupt one-way peer links.
 
 The `Ring` class deliberately has a complete node list so tests can calculate
 the correct answer. Networked nodes hold local neighbor, successor-list, finger,
@@ -129,8 +131,12 @@ successor. After membership converges, a completed write has received an
 acknowledgement from that backup when at least two nodes are present. During failover, operations can return
 HTTP 503 and should be retried. A timed-out write has an uncertain outcome.
 Without `--db`, backups and primaries are all in memory. With `--db`, local
-state survives a process restart, but simultaneous failures or network
-partitions are outside the tested guarantee.
+state survives a process restart. The single-failure write guarantee applies
+after a connected ring has converged. A two-node network partition can make a
+node appear to be a singleton; it may then acknowledge a write before another
+node has a copy. Both nodes repair their routing and backups after the tested
+one-way link heals, but writes acknowledged during that partition are not
+covered by the failure guarantee.
 Ordinary writes send one record and request result to the successor. A new or
 out-of-sync backup receives a full snapshot before its acknowledgement counts;
 the owner also reconciles with a full snapshot about every five seconds. The
@@ -193,7 +199,8 @@ at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
 ## Improvements to evaluate next
 
-1. Test joining-node restarts and handoffs in rings with several existing nodes.
-2. Test concurrent joins and network partitions.
-3. If surviving two adjacent failures becomes a goal, increase the replication
+1. If writes must remain protected during network partitions, define a stricter
+   availability/consistency policy and test it with multi-node partitions.
+2. If surviving two adjacent failures becomes a goal, increase the replication
    factor and revise the write-acknowledgment policy.
+3. Expand stress testing for repeated topology changes and larger rings.
