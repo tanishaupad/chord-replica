@@ -40,6 +40,104 @@ def key_url(peer, key):
 
 
 class StoreTests(unittest.TestCase):
+    def test_delta_ack_loss_retries_without_new_version(self):
+        owner = MutableNode(Peer(5, "http://127.0.0.1:9005"))
+        backup = Store(6, 38)
+        owner.set_successor(Peer(38, "http://127.0.0.1:9038"))
+        calls = []
+        lose_update_ack = True
+
+        def deliver(url, body):
+            nonlocal lose_update_ack
+            calls.append(url)
+            if url.endswith("/replica/sync"):
+                backup.sync_replica(body["owner_id"], body["snapshot"])
+            else:
+                backup.apply_replica_update(body["owner_id"], body["update"])
+                if lose_update_ack:
+                    lose_update_ack = False
+                    raise OSError("backup applied update but response was lost")
+            return {"status": "ok"}
+
+        with patch("chord.membership.post_json", side_effect=deliver):
+            owner.operate_record("put", "delta-key", "first", "write-1")
+            with self.assertRaises(OSError):
+                owner.operate_record("put", "delta-key", "second", "write-2")
+            result = owner.operate_record("put", "delta-key", "second", "write-2")
+        self.assertEqual(result["version"], 2)
+        self.assertEqual(sum(url.endswith("/replica/sync") for url in calls), 1)
+        self.assertEqual(sum(url.endswith("/replica/update") for url in calls), 2)
+        backup.promote_replica(5)
+        self.assertEqual(backup.operate("get", "delta-key")["value"], "second")
+        self.assertEqual(backup.operate("put", "delta-key", "second", "write-2"), result)
+
+    def test_periodic_reconciliation_is_not_run_on_every_tick(self):
+        node = MutableNode(Peer(5, "http://127.0.0.1:9005"))
+        node.set_successor(Peer(38, "http://127.0.0.1:9038"))
+        with patch("chord.membership.post_json", return_value={"status": "ok"}) as send:
+            with patch("chord.membership.time.monotonic", return_value=100):
+                node.reconcile_replica()
+                node.reconcile_replica()
+            with patch("chord.membership.time.monotonic", return_value=106):
+                node.reconcile_replica()
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(call.args[0].endswith("/replica/sync") for call in send.call_args_list))
+
+    def test_stale_delta_cannot_revive_deleted_value(self):
+        owner = Store(6, 5)
+        backup = Store(6, 38)
+        backup.sync_replica(5, owner.snapshot())
+        owner.operate("put", "delta-key", "value", "write-1")
+        older = owner.replication_update("write-1")
+        owner.operate("delete", "delta-key", request_id="delete-1")
+        newer = owner.replication_update("delete-1")
+        self.assertFalse(backup.apply_replica_update(5, newer))
+        self.assertTrue(backup.apply_replica_update(5, older))
+        self.assertTrue(backup.apply_replica_update(5, newer))
+        self.assertFalse(backup.apply_replica_update(5, older))
+        backup.promote_replica(5)
+        self.assertFalse(backup.operate("get", "delta-key")["found"])
+        self.assertEqual(backup.snapshot()["records"]["delta-key"]["version"], 2)
+
+    def test_delta_backup_survives_sqlite_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            owner = Store(6, 5)
+            backup = Store(6, 38, db_path=str(Path(directory) / "backup.sqlite3"))
+            backup.sync_replica(5, owner.snapshot())
+            result = owner.operate("put", "delta-key", "saved", "write-1")
+            backup.apply_replica_update(5, owner.replication_update("write-1"))
+            backup._db.close()
+            restored = Store(6, 38, db_path=str(Path(directory) / "backup.sqlite3"))
+            restored.promote_replica(5)
+            self.assertEqual(restored.operate("get", "delta-key")["value"], "saved")
+            self.assertEqual(restored.operate("put", "delta-key", "saved", "write-1"), result)
+            restored._db.close()
+
+    def test_empty_backup_requests_full_sync_before_acknowledging_write(self):
+        owner = MutableNode(Peer(5, "http://127.0.0.1:9005"))
+        owner.set_successor(Peer(38, "http://127.0.0.1:9038"))
+        first_backup = Store(6, 38)
+        backup = first_backup
+        calls = []
+
+        def deliver(url, body):
+            nonlocal backup
+            calls.append(url)
+            if url.endswith("/replica/sync"):
+                backup.sync_replica(body["owner_id"], body["snapshot"])
+                return {"status": "ok"}
+            applied = backup.apply_replica_update(body["owner_id"], body["update"])
+            return {"status": "ok" if applied else "needs-sync"}
+
+        with patch("chord.membership.post_json", side_effect=deliver):
+            owner.operate_record("put", "old-key", "first", "write-1")
+            backup = Store(6, 38)  # The same successor restarted without its data.
+            owner.operate_record("put", "new-key", "second", "write-2")
+        self.assertEqual(sum(url.endswith("/replica/sync") for url in calls), 2)
+        backup.promote_replica(5)
+        self.assertEqual(backup.operate("get", "old-key")["value"], "first")
+        self.assertEqual(backup.operate("get", "new-key")["value"], "second")
+
     def test_database_restores_write_and_request_result(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory) / "node.sqlite3")

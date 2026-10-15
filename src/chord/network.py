@@ -269,6 +269,9 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                 elif self.path == "/replica/sync":
                     node.store.sync_replica(body["owner_id"], body["snapshot"])
                     result = {"status": "ok"}
+                elif self.path == "/replica/update":
+                    applied = node.store.apply_replica_update(body["owner_id"], body["update"])
+                    result = {"status": "ok" if applied else "needs-sync"}
                 else:
                     self.send_json(404, {"error": "unknown endpoint"})
                     return

@@ -205,6 +205,28 @@ class Store:
             self._load_tables()
             raise
 
+    def _persist_replica_update(self, owner_id: int, key: str, request_id: str) -> None:
+        if self._db is None:
+            return
+        record = self._replicas[owner_id][key]
+        entry = self._replica_requests[owner_id][request_id]
+        try:
+            with self._db:
+                self._db.execute(
+                    "INSERT INTO replica_records VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(owner_id, record_key) DO UPDATE SET "
+                    "value=excluded.value, version=excluded.version",
+                    (owner_id, key, record.value, record.version))
+                self._db.execute(
+                    "INSERT INTO replica_requests VALUES (?, ?, ?) "
+                    "ON CONFLICT(owner_id, request_id) DO UPDATE SET entry=excluded.entry",
+                    (owner_id, request_id, json.dumps(entry)))
+                self._db.execute("INSERT OR REPLACE INTO replica_generations VALUES (?, ?)",
+                                 (owner_id, self._replica_generations[owner_id]))
+        except Exception:
+            self._load_tables()
+            raise
+
     def _persist(self) -> None:
         if self._db is None:
             return
@@ -418,6 +440,45 @@ class Store:
         with self._lock:
             return {"generation": self._generation, "records": self.export(),
                     "requests": self.export_requests()}
+
+    def replication_update(self, request_id: str) -> dict:
+        """Return the current key state plus one durable write result for a backup."""
+        with self._lock:
+            entry = self._requests[request_id]
+            key = entry["key"]
+            return {"generation": self._generation, "key": key,
+                    "record": self._records[key].to_dict(), "request_id": request_id,
+                    "request": dict(entry)}
+
+    def apply_replica_update(self, owner_id: int, update: dict) -> bool:
+        if not isinstance(owner_id, int) or owner_id == self.owner_id:
+            raise ValueError("invalid replica owner")
+        generation = update["generation"]
+        key = update["key"]
+        request_id = update["request_id"]
+        entry = update["request"]
+        record = Record.from_dict(update["record"])
+        if (not isinstance(generation, int) or generation < 0
+                or not isinstance(key, str) or not key
+                or not isinstance(request_id, str) or not request_id
+                or not isinstance(entry, dict) or entry.get("key") != key
+                or entry.get("action") not in ("put", "delete")
+                or not isinstance(entry.get("result"), dict)
+                or entry["result"].get("request_id") != request_id
+                or not isinstance(entry["result"].get("version"), int)
+                or entry["result"]["version"] > record.version):
+            raise ValueError("invalid replica update")
+        with self._lock:
+            current = self._replica_generations.get(owner_id)
+            if current is None or generation < current or generation > current + 1:
+                return False
+            old = self._replicas.setdefault(owner_id, {}).get(key)
+            if old is None or record.version >= old.version:
+                self._replicas[owner_id][key] = record
+            self._replica_requests.setdefault(owner_id, {})[request_id] = self._normalize_entry(entry)
+            self._replica_generations[owner_id] = generation
+            self._persist_replica_update(owner_id, key, request_id)
+            return True
 
     def sync_replica(self, owner_id: int, snapshot: dict) -> None:
         if not isinstance(owner_id, int) or owner_id == self.owner_id:

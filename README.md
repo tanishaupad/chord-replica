@@ -3,6 +3,9 @@
 An educational implementation of Chord, beginning with a deterministic ring
 model that can serve as an oracle for the networked implementation.
 
+The reasons behind the protocol and storage choices are kept in
+[Design decisions](docs/design-decisions.md).
+
 ## Current milestone
 
 - Stable SHA-256 based identifiers in a configurable `2^m` space.
@@ -21,6 +24,8 @@ model that can serve as an oracle for the networked implementation.
 - One successor keeps a backup copy of each owner's records. A successor list
   helps repair routing after a crash, and the surviving successor promotes
   the failed predecessor's backup records.
+- Ordinary writes replicate one changed record and its retry result. A new
+  backup first receives a full snapshot; periodic snapshots repair drift.
 - Versioned deletion markers prevent an older backup from reviving a key.
 - Request IDs make repeated `PUT` and `DELETE` calls idempotent within a
   configurable retry window, including after a join handoff or backup promotion.
@@ -122,13 +127,13 @@ HTTP 503 and should be retried. A timed-out write has an uncertain outcome.
 Without `--db`, backups and primaries are all in memory. With `--db`, local
 state survives a process restart, but simultaneous failures or network
 partitions are outside the tested guarantee.
-The current implementation sends the owner's full record snapshot to its
-successor after each write and maintenance pass. This keeps the first version
-simple, but costs more bandwidth as the number of records grows. The request-ID
-history is pruned after its retry window. SQLite stores records and request
+Ordinary writes send one record and request result to the successor. A new or
+out-of-sync backup receives a full snapshot before its acknowledgement counts;
+the owner also reconciles with a full snapshot about every five seconds. The
+request-ID history is pruned after its retry window. SQLite stores records and request
 results in separate tables and commits the two changed rows together on an
-ordinary write. Backups still receive full owner snapshots over HTTP, and
-membership transfers still rewrite larger groups of database rows. Existing
+ordinary write. Membership transfers and periodic reconciliation still send
+larger snapshots. Existing
 SQLite files from the previous single-snapshot format migrate when opened.
 
 A join token can be queried at `/handoff/status?token=...` and finishing the
@@ -169,8 +174,8 @@ at `/lookup?identifier=KEY_ID`; use `/state` to inspect its local routing state.
 
 ## Improvements to evaluate next
 
-1. Replace full-snapshot replication on each write with per-record updates and
-   periodic reconciliation.
-2. Test process restarts during a live multi-node handoff and strengthen
+1. Test process restarts during a live multi-node handoff and strengthen
    crash-recovery timing checks.
-3. Test concurrent joins, partitions, and larger failure combinations.
+2. Test concurrent joins, partitions, and larger failure combinations.
+3. Benchmark write latency and bytes transferred against the prior
+   full-snapshot protocol.

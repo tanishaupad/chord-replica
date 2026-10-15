@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from uuid import uuid4
 
 from .network import NodeConfig, Peer, get_json, lookup, post_json
 from .ring import in_interval
@@ -20,6 +21,10 @@ class MutableNode:
         self.self_peer = self_peer
         self.bits = bits
         self._lock = threading.RLock()
+        self._replication_lock = threading.RLock()
+        self._seeded_successor: Peer | None = None
+        self._last_replica_sync = 0.0
+        self._reconcile_interval = 5.0
         self._successor = self_peer
         self._successors = [self_peer]
         self._predecessor: Peer | None = None
@@ -44,31 +49,59 @@ class MutableNode:
             return self._ready
 
     def set_successor(self, peer: Peer) -> None:
-        with self._lock:
-            self._successor = peer
-            self._fingers[0] = peer
-            self._successors = [peer] + [candidate for candidate in self._successors
-                                         if candidate not in (peer, self.self_peer)][:2]
+        with self._replication_lock:
+            with self._lock:
+                if peer != self._successor:
+                    self._seeded_successor = None
+                self._successor = peer
+                self._fingers[0] = peer
+                self._successors = [peer] + [candidate for candidate in self._successors
+                                             if candidate not in (peer, self.self_peer)][:2]
 
     def operate_record(self, action: str, key: str, value: str | None = None,
                        request_id: str | None = None) -> dict:
-        with self._lock:
-            if not self._ready:
-                raise RuntimeError("node is joining; retry shortly")
-            if self._leaving:
-                raise RuntimeError("node is leaving; retry shortly")
-        result = self.store.operate(action, key, value, request_id)
-        if action in ("put", "delete") and "redirect" not in result:
-            self.sync_replica()
-        return result
+        with self._replication_lock:
+            with self._lock:
+                if not self._ready:
+                    raise RuntimeError("node is joining; retry shortly")
+                if self._leaving:
+                    raise RuntimeError("node is leaving; retry shortly")
+            if action in ("put", "delete") and request_id is None:
+                request_id = uuid4().hex
+            result = self.store.operate(action, key, value, request_id)
+            if action in ("put", "delete") and "redirect" not in result:
+                successor = self.snapshot().successor
+                if successor != self.self_peer:
+                    if self._seeded_successor != successor:
+                        self.sync_replica()
+                    else:
+                        response = post_json(f"{successor.url}/replica/update", {
+                            "owner_id": self.self_peer.identifier,
+                            "update": self.store.replication_update(request_id),
+                        })
+                        if response.get("status") == "needs-sync":
+                            self.sync_replica()
+            return result
 
     def sync_replica(self) -> None:
-        successor = self.snapshot().successor
-        if successor != self.self_peer:
-            post_json(f"{successor.url}/replica/sync", {
-                "owner_id": self.self_peer.identifier,
-                "snapshot": self.store.snapshot(),
-            })
+        with self._replication_lock:
+            successor = self.snapshot().successor
+            if successor != self.self_peer:
+                post_json(f"{successor.url}/replica/sync", {
+                    "owner_id": self.self_peer.identifier,
+                    "snapshot": self.store.snapshot(),
+                })
+                self._seeded_successor = successor
+                self._last_replica_sync = time.monotonic()
+
+    def reconcile_replica(self) -> None:
+        with self._replication_lock:
+            successor = self.snapshot().successor
+            if successor != self.self_peer and (
+                successor != self._seeded_successor
+                or time.monotonic() - self._last_replica_sync >= self._reconcile_interval
+            ):
+                self.sync_replica()
 
     def set_predecessor(self, peer: Peer) -> None:
         with self._lock:
@@ -122,6 +155,7 @@ class MutableNode:
             self._successor = successor
             self._fingers = [successor] * self.bits
             self._predecessor = None
+        self._seeded_successor = None
         handoff_url = f"{successor.url}/handoff"
         handoff = self._retry_post(f"{handoff_url}/begin", {"peer": self.self_peer.to_dict()})
         token = handoff["token"]
@@ -149,7 +183,7 @@ class MutableNode:
             post_json(f"{successor.url}/notify", {"peer": self.self_peer.to_dict()})
         except OSError:
             pass
-        self.sync_replica()
+        self.reconcile_replica()
 
     @staticmethod
     def _retry_post(url: str, body: dict, attempts: int = 3) -> dict:
@@ -205,7 +239,7 @@ class MutableNode:
                         self._successors.append(peer)
                     if len(self._successors) >= 3:
                         break
-        self.sync_replica()
+        self.reconcile_replica()
 
     def check_successor(self) -> None:
         with self._lock:
