@@ -6,6 +6,7 @@ import threading
 
 from .network import NodeConfig, Peer, get_json, lookup, post_json
 from .ring import in_interval
+from .store import Store
 
 
 class MutableNode:
@@ -21,6 +22,7 @@ class MutableNode:
         self._predecessor: Peer | None = None
         self._fingers = [self_peer] * bits
         self._next_finger = 1 if bits > 1 else 0
+        self.store = Store(bits, self_peer.identifier)
 
     def snapshot(self) -> NodeConfig:
         with self._lock:
@@ -61,7 +63,32 @@ class MutableNode:
             self._successor = successor
             self._fingers = [successor] * self.bits
             self._predecessor = None
-        post_json(f"{successor.url}/notify", {"peer": self.self_peer.to_dict()})
+        handoff = post_json(f"{successor.url}/handoff/begin", {"peer": self.self_peer.to_dict()})
+        token = handoff["token"]
+        try:
+            self.store.install(handoff["records"])
+            post_json(f"{successor.url}/handoff/finish", {"token": token})
+        except Exception:
+            try:
+                post_json(f"{successor.url}/handoff/abort", {"token": token})
+            except OSError:
+                pass
+            raise
+        # The source now redirects old routes to this live node. If this
+        # notification is lost, periodic stabilization will send it again.
+        try:
+            post_json(f"{successor.url}/notify", {"peer": self.self_peer.to_dict()})
+        except OSError:
+            pass
+
+    def begin_handoff(self, joining: Peer) -> dict:
+        with self._lock:
+            predecessor = self._predecessor
+            successor = self._successor
+        if predecessor is None and successor != self.self_peer:
+            raise RuntimeError("owner's predecessor is not known yet; retry join")
+        start = predecessor.identifier if predecessor is not None else self.self_peer.identifier
+        return self.store.begin_handoff(start, joining)
 
     def stabilize(self) -> None:
         with self._lock:

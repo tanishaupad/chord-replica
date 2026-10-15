@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 from urllib.request import Request
 
-from .ring import Ring, in_interval
+from .ring import Ring, hash_identifier, in_interval
 
 
 @dataclass(frozen=True)
@@ -145,6 +145,30 @@ def lookup(config: NodeConfig, identifier: int, timeout: float = 1.0) -> dict[st
     raise RuntimeError("lookup exceeded hop limit")
 
 
+def data_operation(node: Any, action: str, key: str, value: str | None = None) -> tuple[dict, Peer]:
+    """Find a key owner and follow handoff redirects if routing is still stale."""
+    config = node.snapshot()
+    result = lookup(config, hash_identifier(key, config.bits))
+    current = Peer.from_dict(result["owner"])
+    seen: set[int] = set()
+    for _ in range(32):
+        if current.identifier in seen:
+            raise RuntimeError("record redirect cycle")
+        seen.add(current.identifier)
+        try:
+            response = (
+                node.store.operate(action, key, value)
+                if current == config.self_peer
+                else post_json(f"{current.url}/record", {"action": action, "key": key, "value": value})
+            )
+        except OSError as exc:
+            raise RuntimeError(f"record owner {current.identifier} is unavailable") from exc
+        if "redirect" not in response:
+            return response, current
+        current = Peer.from_dict(response["redirect"])
+    raise RuntimeError("too many record redirects")
+
+
 def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -159,11 +183,17 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                     if hasattr(node, "predecessor"):
                         predecessor = node.predecessor()
                         state["predecessor"] = predecessor.to_dict() if predecessor else None
+                        state["record_count"] = node.store.count()
                     self.send_json(200, state)
                     return
                 if parsed.path == "/predecessor" and hasattr(node, "predecessor"):
                     predecessor = node.predecessor()
                     self.send_json(200, {"predecessor": predecessor.to_dict() if predecessor else None})
+                    return
+                if parsed.path == "/kv" and hasattr(node, "store"):
+                    key = self.query_key(parsed.query)
+                    result, owner = data_operation(node, "get", key)
+                    self.send_json(200 if result["found"] else 404, {"key": key, "owner": owner.to_dict(), **result})
                     return
                 if parsed.path not in ("/step", "/lookup"):
                     self.send_json(404, {"error": "unknown endpoint"})
@@ -180,18 +210,68 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
                 self.send_json(503, {"error": str(exc)})
 
         def do_POST(self) -> None:
-            if self.path != "/notify" or not hasattr(node, "notify"):
+            if not hasattr(node, "notify"):
                 self.send_json(404, {"error": "unknown endpoint"})
                 return
             try:
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 4096:
-                    raise ValueError("invalid request length")
-                body = json.loads(self.rfile.read(length))
-                node.notify(Peer.from_dict(body["peer"]))
-                self.send_json(200, {"status": "ok"})
+                body = self.read_body()
+                if self.path == "/notify":
+                    node.notify(Peer.from_dict(body["peer"]))
+                    result = {"status": "ok"}
+                elif self.path == "/record":
+                    result = node.store.operate(body["action"], body["key"], body.get("value"))
+                elif self.path == "/handoff/begin":
+                    result = node.begin_handoff(Peer.from_dict(body["peer"]))
+                elif self.path == "/handoff/finish":
+                    node.store.finish_handoff(body["token"])
+                    result = {"status": "ok"}
+                elif self.path == "/handoff/abort":
+                    node.store.abort_handoff(body["token"])
+                    result = {"status": "ok"}
+                else:
+                    self.send_json(404, {"error": "unknown endpoint"})
+                    return
+                self.send_json(200, result)
             except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 self.send_json(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self.send_json(503, {"error": str(exc)})
+
+        def do_PUT(self) -> None:
+            self.mutate("put")
+
+        def do_DELETE(self) -> None:
+            self.mutate("delete")
+
+        def mutate(self, action: str) -> None:
+            parsed = urlsplit(self.path)
+            if parsed.path != "/kv" or not hasattr(node, "store"):
+                self.send_json(404, {"error": "unknown endpoint"})
+                return
+            try:
+                key = self.query_key(parsed.query)
+                value = self.read_body().get("value") if action == "put" else None
+                result, owner = data_operation(node, action, key, value)
+                self.send_json(200, {"key": key, "owner": owner.to_dict(), **result})
+            except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                self.send_json(400, {"error": str(exc)})
+            except RuntimeError as exc:
+                self.send_json(503, {"error": str(exc)})
+
+        def query_key(self, query: str) -> str:
+            values = parse_qs(query).get("key", [])
+            if len(values) != 1 or not values[0]:
+                raise ValueError("provide one nonempty key")
+            return values[0]
+
+        def read_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 < length <= 1_000_000:
+                raise ValueError("invalid request length")
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError("request body must be a JSON object")
+            return body
 
         def send_json(self, status: int, value: dict[str, Any]) -> None:
             payload = json.dumps(value).encode("utf-8")
@@ -208,21 +288,30 @@ def make_handler(node: Any) -> type[BaseHTTPRequestHandler]:
 
 
 def serve(node: Any, host: str, port: int, *, join: str | None = None, interval: float = 0.2) -> None:
+    import threading
+    import time
+
     server = ThreadingHTTPServer((host, port), make_handler(node))
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     stop = None
     maintenance = None
     try:
+        # The joining node must be reachable before its old owner redirects
+        # requests to it at the end of the handoff.
+        server_thread.start()
         if join is not None:
             node.join(join)
         if hasattr(node, "maintenance_loop"):
-            import threading
             stop = threading.Event()
             maintenance = threading.Thread(target=node.maintenance_loop, args=(stop, interval), daemon=True)
             maintenance.start()
-        server.serve_forever()
+        while True:
+            time.sleep(1)
     finally:
         if stop is not None:
             stop.set()
         if maintenance is not None:
             maintenance.join(timeout=2)
+        server.shutdown()
+        server_thread.join(timeout=2)
         server.server_close()
