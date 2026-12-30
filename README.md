@@ -6,6 +6,10 @@ model that can serve as an oracle for the networked implementation.
 The reasons behind the protocol and storage choices are kept in
 [Design decisions](docs/design-decisions.md).
 
+An optional [Clojure routing port](docs/functional-routing.md) provides a pure,
+immutable reference implementation and a cross-language parity check. The
+live network nodes remain in Python.
+
 ## Current milestone
 
 - Stable SHA-256 based identifiers in a configurable `2^m` space.

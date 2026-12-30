@@ -4,6 +4,11 @@ This is the living record of the project's main architectural choices. Update
 it when a choice changes, along with the tests that establish its behavior.
 The goal is a small, inspectable Chord implementation, not a production DHT.
 
+An optional Clojure port of the deterministic ring logic is described in
+[Functional routing port](functional-routing.md). It is kept separate from the
+Python network service so the functional experiment can be verified without
+changing the live protocol.
+
 ## Ring and routing
 
 | Decision | Why | Cost or limit |

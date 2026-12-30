@@ -1,0 +1,3 @@
+{:paths ["src-clj" "test-clj"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.8"}}
+ :aliases {:test {:main-opts ["-m" "chord.ring-test"]}}}
